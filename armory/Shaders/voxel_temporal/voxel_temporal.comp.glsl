@@ -44,6 +44,32 @@ uniform layout(r16f) image3D voxelsOut;
 #endif
 
 uniform int clipmapLevel;
+#ifdef _VoxelGI
+uniform float envmapStrength;
+#ifdef _Irr
+#include "std/shirr.glsl"
+uniform float shirr[7 * 4];
+#endif
+
+// Diffuse environment irradiance for a voxel normal (was stored per voxel by voxelization)
+vec3 getEnv(const vec3 n) {
+#ifdef _Irr
+	vec4 shPacked[7];
+	for (int i = 0; i < 7; i++)
+		shPacked[i] = vec4(shirr[i * 4], shirr[i * 4 + 1], shirr[i * 4 + 2], shirr[i * 4 + 3]);
+	vec3 envl = shIrradiance(n, shPacked);
+	#ifdef _EnvTex
+	envl /= PI;
+	#endif
+	#ifdef _EnvLDR
+	envl = pow(envl, vec3(2.2));
+	#endif
+	return envl * envmapStrength;
+#else
+	return vec3(0.0);
+#endif
+}
+#endif
 #ifndef _ConetraceClipmaps // declared by std/conetrace.glsl
 #define _ConetraceClipmaps
 uniform float clipmaps[voxelgiClipmapCount * 10];
@@ -81,7 +107,7 @@ void main() {
 
 		if (i < 6) {
 			#ifdef _VoxelGI
-			int count = int(imageLoad(voxels, src + ivec3(0, 0, voxelgiResolution.x * 15)));
+			int count = int(imageLoad(voxels, src + ivec3(0, 0, voxelgiResolution.x * 12)));
 			if (count > 0) {
 				vec4 basecol = vec4(0.0);
 				basecol.r = float(imageLoad(voxels, src)) / 1024;
@@ -99,15 +125,10 @@ void main() {
 				N.g = float(imageLoad(voxels, src + ivec3(0, 0, voxelgiResolution.x * 8))) / 1024;
 				N /= count;
 				N = decode_oct(N.rg * 2.0 - 1.0);
-				vec3 envl = vec3(0.0);
-				envl.r = float(imageLoad(voxels, src + ivec3(0, 0, voxelgiResolution.x * 9))) / 1024;
-				envl.g = float(imageLoad(voxels, src + ivec3(0, 0, voxelgiResolution.x * 10))) / 1024;
-				envl.b = float(imageLoad(voxels, src + ivec3(0, 0, voxelgiResolution.x * 11))) / 1024;
-				envl /= count;
 				vec3 light = vec3(0.0);
-				light.r = float(imageLoad(voxels, src + ivec3(0, 0, voxelgiResolution.x * 12))) / 1024;
-				light.g = float(imageLoad(voxels, src + ivec3(0, 0, voxelgiResolution.x * 13))) / 1024;
-				light.b = float(imageLoad(voxels, src + ivec3(0, 0, voxelgiResolution.x * 14))) / 1024;
+				light.r = float(imageLoad(voxels, src + ivec3(0, 0, voxelgiResolution.x * 9))) / 1024;
+				light.g = float(imageLoad(voxels, src + ivec3(0, 0, voxelgiResolution.x * 10))) / 1024;
+				light.b = float(imageLoad(voxels, src + ivec3(0, 0, voxelgiResolution.x * 11))) / 1024;
 				light /= count;
 
 				//clipmap to world
@@ -117,10 +138,11 @@ void main() {
 				wposition *= voxelgiResolution.x;
 				wposition += vec3(clipmaps[clipmapLevel * 10 + 4], clipmaps[clipmapLevel * 10 + 5], clipmaps[clipmapLevel * 10 + 6]);
 
+				// light already carries the surface albedo (applied at voxelization);
+				// the traced bounce and the environment are incoming radiance and need it here.
 				radiance = basecol;
 				vec4 trace = traceDiffuse(wposition, N, voxelsSampler, clipmaps);
-				vec3 indirect = trace.rgb + envl.rgb * (1.0 - trace.a);
-				radiance.rgb *= light + indirect;
+				radiance.rgb = light + basecol.rgb * (trace.rgb + getEnv(N) * (1.0 - trace.a));
 				radiance.rgb += emission.rgb;
 			}
 			#else

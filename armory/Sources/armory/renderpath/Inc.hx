@@ -29,6 +29,8 @@ class Inc {
 	static var m = iron.math.Mat4.identity();
 	static var voxel_ca1:kha.compute.ConstantLocation;
 	static var voxel_cb1:kha.compute.ConstantLocation;
+	static var voxel_cc1:kha.compute.ConstantLocation;
+	static var voxel_cd1:kha.compute.ConstantLocation;
 	#if (rp_voxels == "Voxel GI")
 	static var voxel_td1:kha.compute.TextureUnit;
 	static var voxel_te1:kha.compute.TextureUnit;
@@ -740,7 +742,7 @@ class Inc {
 						t.format = "R32";
 						t.width = res * 6;
 						t.height = res;
-						t.depth = res * 16;
+						t.depth = res * 13; // basecol rgba, emission rgb, normal rg, light rgb, count
 						t.mipmaps = false;
 					}
 				}
@@ -881,6 +883,10 @@ class Inc {
 			#if (rp_voxels == "Voxel GI")
 			voxel_td1 = voxel_sh1.getTextureUnit("voxelsSampler");
 			voxel_te1 = voxel_sh1.getTextureUnit("SDF");
+			voxel_cc1 = voxel_sh1.getConstantLocation("envmapStrength");
+			#if arm_irradiance
+			voxel_cd1 = voxel_sh1.getConstantLocation("shirr");
+			#end
 			#end
 		}
 		#if (arm_voxelgi_shadows || rp_voxels == "Voxel GI")
@@ -1020,6 +1026,14 @@ class Inc {
 		kha.compute.Compute.setFloats(voxel_ca1, fa);
 
 		kha.compute.Compute.setInt(voxel_cb1, iron.RenderPath.clipmapLevel);
+
+		#if (rp_voxels == "Voxel GI")
+		var world = iron.Scene.active.world;
+		kha.compute.Compute.setFloat(voxel_cc1, world == null ? 0.0 : world.probe.raw.strength);
+		#if arm_irradiance
+		kha.compute.Compute.setFloats(voxel_cd1, world == null ? iron.data.WorldData.getEmptyIrradiance() : world.probe.irradiance);
+		#end
+		#end
 
 		kha.compute.Compute.compute(Std.int(res / 8), Std.int(res / 8), Std.int(res / 8));
 	}
