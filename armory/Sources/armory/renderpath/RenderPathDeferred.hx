@@ -79,6 +79,12 @@ class RenderPathDeferred {
 			#if (rp_voxels == "Voxel GI")
 			Inc.initGI("voxels_diffuse");
 			Inc.initGI("voxels_specular");
+			#if rp_ddgi
+			DDGI.init(path);
+			#end
+			#if rp_ddgi_debug
+			path.loadShader("shader_datas/ddgi_debug/ddgi_debug");
+			#end
 			#else
 			path.loadShader("shader_datas/deferred_light/deferred_light_VoxelAOvar");
 			Inc.initGI("voxels_ao");
@@ -781,6 +787,9 @@ class RenderPathDeferred {
 
 			if (iron.RenderPath.pre_clear == true)
 			{
+				#if rp_ddgi
+				DDGI.reset = true;
+				#end
 				path.clearImage("voxels", 0x00000000);
 				path.clearImage("voxelsOut", 0x00000000);
 				path.clearImage("voxelsOutB", 0x00000000);
@@ -817,6 +826,10 @@ class RenderPathDeferred {
 
 			#if (rp_voxels == "Voxel GI")
 			Inc.computeVoxelsSDF();
+			#end
+
+			#if rp_ddgi
+			DDGI.update();
 			#end
 
 			if (iron.RenderPath.res_pre_clear == true) {
@@ -918,7 +931,11 @@ class RenderPathDeferred {
 			Inc.resolveAO();
 			path.bindTarget("voxels_ao", "voxels_ao");
 			#else
+			#if rp_ddgi
+			DDGI.resolve();
+			#else
 			Inc.resolveDiffuse();
+			#end
 			Inc.resolveSpecular();
 			path.bindTarget("voxels_diffuse", "voxels_diffuse");
 			path.bindTarget("voxels_specular", "voxels_specular");
@@ -1009,6 +1026,19 @@ class RenderPathDeferred {
 				path.setTarget("tex"); // Re-binds depth
 				path.drawSkydome("shader_datas/World_" + Scene.active.raw.world_ref + "/World_" + Scene.active.raw.world_ref);
 			}
+		}
+		#end
+
+		#if rp_ddgi_debug
+		if (armory.data.Config.raw.rp_gi != false) {
+			#if (!kha_opengl)
+			path.setDepthFrom("tex", "gbuffer1"); // Unbind depth so we can read it
+			#end
+			path.setTarget("tex");
+			DDGI.drawDebug();
+			#if (!kha_opengl)
+			path.setDepthFrom("tex", "gbuffer0"); // Re-bind depth
+			#end
 		}
 		#end
 

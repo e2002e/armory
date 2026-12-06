@@ -70,6 +70,12 @@ class Inc {
 	#if arm_envcol
 	static var voxel_ch3:kha.compute.ConstantLocation;
 	#end
+	#if rp_ddgi
+	static var ddgi_ta1:kha.compute.TextureUnit;
+	static var ddgi_tb1:kha.compute.TextureUnit;
+	static var ddgi_tc1:kha.compute.TextureUnit;
+	static var ddgi_ca1:kha.compute.ConstantLocation;
+	#end
 	#if (rp_voxels == "Voxel GI")
 	static var voxel_sh4:kha.compute.Shader = null;
 	static var voxel_ta4:kha.compute.TextureUnit;
@@ -884,6 +890,12 @@ class Inc {
 			voxel_td1 = voxel_sh1.getTextureUnit("voxelsSampler");
 			voxel_te1 = voxel_sh1.getTextureUnit("SDF");
 			voxel_cc1 = voxel_sh1.getConstantLocation("envmapStrength");
+			#if rp_ddgi
+			ddgi_ta1 = voxel_sh1.getTextureUnit("ddgiIrradiance");
+			ddgi_tb1 = voxel_sh1.getTextureUnit("ddgiDepth");
+			ddgi_tc1 = voxel_sh1.getTextureUnit("ddgiOffsets");
+			ddgi_ca1 = voxel_sh1.getConstantLocation("ddgiGrid");
+			#end
 			#if arm_irradiance
 			voxel_cd1 = voxel_sh1.getConstantLocation("shirr");
 			#end
@@ -1030,6 +1042,14 @@ class Inc {
 		#if (rp_voxels == "Voxel GI")
 		var world = iron.Scene.active.world;
 		kha.compute.Compute.setFloat(voxel_cc1, world == null ? 0.0 : world.probe.raw.strength);
+		#if rp_ddgi
+		kha.compute.Compute.setSampledTexture(ddgi_ta1, rts.get("ddgi_irradiance").image);
+		kha.compute.Compute.setSampledTexture(ddgi_tb1, rts.get("ddgi_depth").image);
+		DDGI.setAtlasSampler(ddgi_ta1);
+		DDGI.setAtlasSampler(ddgi_tb1);
+		kha.compute.Compute.setSampledTexture(ddgi_tc1, rts.get("ddgi_offsets").image);
+		kha.compute.Compute.setFloats(ddgi_ca1, DDGI.voxelGrid());
+		#end
 		#if arm_irradiance
 		kha.compute.Compute.setFloats(voxel_cd1, world == null ? iron.data.WorldData.getEmptyIrradiance() : world.probe.irradiance);
 		#end

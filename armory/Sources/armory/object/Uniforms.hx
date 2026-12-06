@@ -213,6 +213,11 @@ class Uniforms {
 
 	public static function floatsLink(object: Object, mat: MaterialData, link: String): Float32Array {
 		switch (link) {
+			#if rp_ddgi
+			case "_ddgiGrid": {
+				return armory.renderpath.DDGI.grid;
+			}
+			#end
 			#if (rp_voxels != "Off")
 			case "_clipmaps": {
 				var clipmaps = iron.RenderPath.clipmaps;

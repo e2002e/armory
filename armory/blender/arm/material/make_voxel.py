@@ -38,7 +38,7 @@ else:
 
 def make(context_id):
     rpdat = arm.utils.get_rp()
-    if rpdat.rp_voxels == 'Voxel GI':
+    if rpdat.rp_voxels in ('Voxel GI', 'DDGI'):
         con = make_gi(context_id)
     else:
         con = make_ao(context_id)

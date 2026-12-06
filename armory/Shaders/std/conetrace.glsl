@@ -137,7 +137,6 @@ vec4 traceCone(const sampler3D voxels, const sampler3D voxelsSDF, const vec3 ori
 	float dist = voxelSize0;
 	float step_dist = dist;
 	vec3 samplePos;
-	int clipmap_index0 = 0;
 
 	vec3 aniso_direction = -dir;
 	vec3 face_offset = vec3(
@@ -151,22 +150,20 @@ vec4 traceCone(const sampler3D voxels, const sampler3D voxelsSDF, const vec3 ori
 	vec3 start_pos = origin + n * dist;
 	float startLod = clipmapMinLod(start_pos);
 
-    while (alpha < 1.0 && dist < MAX_DISTANCE && clipmap_index0 < voxelgiClipmapCount) {
+    while (alpha < 1.0 && dist < MAX_DISTANCE) {
 		vec4 mipSample = vec4(0.0);
 		float diam = max(voxelSize0, dist * coneCoefficient);
-		float lod = clamp(log2(diam / voxelSize0), clipmap_index0, voxelgiClipmapCount - 1);
-
-		float clipmap_index = floor(lod);
+		float coneLod = max(log2(diam / voxelSize0), startLod);
+		vec3 p0 = start_pos + dir * dist;
+		float lod = max(coneLod, clipmapMinLod(p0));
+		if (lod >= float(voxelgiClipmapCount)) break; // left the outermost clipmap
+		lod = min(lod, float(voxelgiClipmapCount - 1));
+        float clipmap_index = floor(lod);
 		float clipmap_blend = fract(lod);
 		float voxelSize = float(clipmaps[int(clipmap_index * 10)]);
-		vec3 p0 = origin + n * voxelSize + dir * dist;
-		samplePos = (p0 - vec3(clipmaps[int(clipmap_index * 10 + 4)], clipmaps[int(clipmap_index * 10 + 5)], clipmaps[int(clipmap_index * 10 + 6)])) / (voxelSize * voxelgiResolution);
-		samplePos = samplePos * 0.5 + 0.5;
 
-		if (any(notEqual(samplePos, clamp(samplePos, vec3(0.0), vec3(1.0))))) {
-			clipmap_index0++;
-			continue;
-		}
+        samplePos = (p0 - vec3(clipmaps[int(clipmap_index * 10 + 4)], clipmaps[int(clipmap_index * 10 + 5)], clipmaps[int(clipmap_index * 10 + 6)])) / (voxelSize * voxelgiResolution);
+		samplePos = samplePos * 0.5 + 0.5;
 
 		mipSample = sampleVoxel(voxels, p0, clipmap_index, step_dist, precomputed_direction, face_offset, direction_weight);
 

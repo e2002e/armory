@@ -29,6 +29,14 @@ THE SOFTWARE.
 #include "std/conetrace.glsl"
 #include "std/brdf.glsl"
 
+#ifdef _DDGI
+#define _DDGISample
+#include "std/ddgi.glsl"
+uniform sampler2D ddgiIrradiance;
+uniform sampler2D ddgiDepth;
+uniform sampler2D ddgiOffsets;
+#endif
+
 #ifdef _VoxelGI
 uniform sampler3D voxelsSampler;
 uniform layout(r32ui) uimage3D voxels;
@@ -141,8 +149,15 @@ void main() {
 				// light already carries the surface albedo (applied at voxelization);
 				// the traced bounce and the environment are incoming radiance and need it here.
 				radiance = basecol;
+				#ifdef _DDGI
+				// Bounce from the previous frame's DDGI probes (infinite bounces as in the paper)
+				float gridWeight;
+				vec4 irr = ddgiSampleIrradiance(wposition, N, N, ddgiIrradiance, ddgiDepth, ddgiOffsets, gridWeight);
+				radiance.rgb = light + basecol.rgb * mix(getEnv(N), irr.rgb * voxelgiOcc, gridWeight);
+				#else
 				vec4 trace = traceDiffuse(wposition, N, voxelsSampler, clipmaps);
 				radiance.rgb = light + basecol.rgb * (trace.rgb + getEnv(N) * (1.0 - trace.a));
+				#endif
 				radiance.rgb += emission.rgb;
 			}
 			#else

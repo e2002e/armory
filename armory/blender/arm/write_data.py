@@ -618,10 +618,20 @@ class Main {
     public static inline var projectVersion = '""" + arm.utils.safestr(wrd.arm_project_version) + """';
     public static inline var projectPackage = '""" + arm.utils.safestr(wrd.arm_project_package) + """';""")
 
-        if rpdat.rp_voxels == 'Voxel GI' or rpdat.rp_voxels == 'Voxel AO':
+        if rpdat.rp_voxels in ('Voxel GI', 'Voxel AO', 'DDGI'):
             f.write("""
             public static inline var voxelgiClipmapCount = """ + str(rpdat.arm_voxelgi_clipmap_count) + """;
             public static inline var voxelgiVoxelSize = """ + str(round(rpdat.arm_voxelgi_size * 100) / 100) + """;""")
+        if rpdat.rp_voxels == 'DDGI':
+            pc = rpdat.arm_ddgi_probe_count
+            f.write(f"""
+            public static inline var ddgiProbeCountX = {pc[0]};
+            public static inline var ddgiProbeCountY = {pc[1]};
+            public static inline var ddgiProbeCountZ = {pc[2]};
+            public static inline var ddgiCascadeCount = {rpdat.arm_ddgi_cascades};
+            public static inline var ddgiSpacing = {rpdat.arm_ddgi_spacing};
+            public static inline var ddgiRaysPerProbe = {rpdat.arm_ddgi_rays};
+            public static inline var ddgiUpdateStride = {rpdat.arm_ddgi_update};""")
 
         if rpdat.rp_bloom:
 
@@ -962,7 +972,18 @@ const float voxelgiRange = """ + str(round(rpdat.arm_voxelgi_range * 100) / 100)
 const float voxelgiShad = """ + str(round(rpdat.arm_voxelgi_shad * 100) / 100) + """;
 const float voxelgiEnv = """ + str(round(rpdat.arm_voxelgi_env * 100) / 100) + """;
 """)
-        if rpdat.rp_voxels == 'Voxel GI':
+        if rpdat.rp_voxels == 'DDGI':
+            pc = rpdat.arm_ddgi_probe_count
+            f.write(f"""const ivec3 ddgiProbeCount = ivec3({pc[0]}, {pc[1]}, {pc[2]});
+const int ddgiCascadeCount = {rpdat.arm_ddgi_cascades};
+const float ddgiSpacing = {rpdat.arm_ddgi_spacing:.6f};
+const int ddgiRaysPerProbe = {rpdat.arm_ddgi_rays};
+const float ddgiHysteresis = {rpdat.arm_ddgi_hysteresis:.6f};
+const float ddgiNormalBias = {rpdat.arm_ddgi_normal_bias:.6f};
+const float ddgiViewBias = {rpdat.arm_ddgi_view_bias:.6f};
+const float ddgiMaxRayDistance = {rpdat.arm_ddgi_ray_length:.6f};
+""")
+        if rpdat.rp_voxels in ('Voxel GI', 'DDGI'):
             f.write("""
 const float voxelgiDiff = """ + str(round(rpdat.arm_voxelgi_diff * 100) / 100) + """;
 const float voxelgiRefl = """ + str(round(rpdat.arm_voxelgi_spec * 100) / 100) + """;
