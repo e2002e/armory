@@ -35,7 +35,11 @@ uniform sampler2D gbufferD;
 uniform sampler2D gbuffer0;
 uniform sampler3D voxels;
 uniform sampler3D voxelsSDF;
+#ifdef _DDGI
+uniform layout(rgba16f) image2D voxels_specular; // RGBA64 under rp_ddgi, see Inc.initGI
+#else
 uniform layout(rgba8) image2D voxels_specular;
+#endif
 
 #ifndef _ConetraceClipmaps // declared by std/conetrace.glsl
 #define _ConetraceClipmaps

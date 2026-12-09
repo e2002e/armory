@@ -7,6 +7,15 @@ import armory.math.Helper;
 import kha.arrays.Float32Array;
 
 class Inc {
+	#if rp_ddgi
+	/** Probe atlases for the forward shaded materials (make_mesh under _DDGI). **/
+	public static function bindDDGI() {
+		path.bindTarget("ddgi_irradiance", "ddgiIrradiance");
+		path.bindTarget("ddgi_depth", "ddgiDepth");
+		path.bindTarget("ddgi_offsets", "ddgiOffsets");
+	}
+	#end
+
 	static var path: RenderPath;
 	public static var superSample = 1.0;
 
@@ -641,6 +650,10 @@ class Inc {
 		#end
 		#end
 
+		#if rp_ddgi
+		bindDDGI();
+		#end
+
 		#if rp_ssrs
 		path.bindTarget("_main", "gbufferD");
 		#end
@@ -704,6 +717,11 @@ class Inc {
 			t.displayp = getDisplayp();
 			t.scale = getSuperSampling(); // render resolution, like the gbuffers the resolves read
 			t.format = "RGBA32";
+			#if rp_ddgi
+			// HDR: probe irradiance and traced reflections exceed 1 (the
+			// writers declare rgba16f under _DDGI)
+			if (t.name == "voxels_diffuse" || t.name == "voxels_specular") t.format = "RGBA64";
+			#end
 			#if (rp_voxels == "Voxel AO")
 			if (t.name == "voxels_shadows") t.format = "R8"; // voxel_resolve_shadows declares r8 in AO mode
 			#end

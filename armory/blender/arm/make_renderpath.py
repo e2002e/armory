@@ -133,6 +133,13 @@ def add_world_defs():
                 assets.add_khafile_def('rp_ddgi')
                 for sh in ['ddgi_relocate', 'ddgi_trace', 'ddgi_blend', 'ddgi_resolve']:
                     assets.add_shader_external(arm.utils.get_sdk_path() + '/armory/Shaders/' + sh + '/' + sh + '.comp.glsl')
+                if rpdat.arm_ddgi_rays_source == 'Hardware':
+                    # Probe rays traced against the triangles with ray queries
+                    # (Vulkan); falls back to the voxels when unavailable
+                    assets.add_khafile_def('rp_ddgi_rt')
+                    wrd.world_defs += '_DDGIRT'
+                    assets.add_shader_external(arm.utils.get_sdk_path() + '/armory/Shaders/ddgi_trace_rt/ddgi_trace_rt.comp.glsl')
+                    assets.add_shader_external(arm.utils.get_sdk_path() + '/armory/Shaders/ddgi_reflect_rt/ddgi_reflect_rt.comp.glsl')
                 if rpdat.arm_ddgi_debug:
                     assets.add_khafile_def('rp_ddgi_debug')
                     assets.add_shader_pass('ddgi_debug')

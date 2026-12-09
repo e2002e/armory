@@ -508,7 +508,7 @@ class ArmRPListItem(bpy.types.PropertyGroup):
         name="Method", description="Dynamic global illumination method", default='Off', update=update_renderpath)
     arm_ddgi_probe_count: IntVectorProperty(name="Probes", description="Number of probes along X, Y and Z in each cascade. The grids follow the camera, centered on it", size=3, default=(16, 16, 8), min=2, max=32, update=update_renderpath)
     arm_ddgi_spacing: FloatProperty(name="Spacing", description="Distance between the probes of the first (finest) cascade", default=0.5, min=0.05, max=100.0, subtype='DISTANCE', update=update_renderpath)
-    arm_ddgi_cascades: IntProperty(name="Cascades", description="Number of probe grids. Each covers twice the size of the previous one with twice the spacing, giving distant surfaces coarser probes. The cost grows with every cascade", default=3, min=1, max=4, update=update_renderpath)
+    arm_ddgi_cascades: IntProperty(name="Cascades", description="Number of probe grids. Each covers twice the size of the previous one with twice the spacing, giving distant surfaces coarser probes. The cost grows with every cascade, and cascades beyond the voxel scene only see the sky", default=4, min=1, max=30, soft_max=8, update=update_renderpath)
     arm_ddgi_rays: EnumProperty(
         items=[('64', '64', '64'),
                ('128', '128', '128'),
@@ -521,6 +521,10 @@ class ArmRPListItem(bpy.types.PropertyGroup):
                ('4', '1/4', 'Update a quarter of the probes every frame'),
                ('8', '1/8', 'Update an eighth of the probes every frame')],
         name="Probe Updates", description="Probes traced per frame. Fewer is faster but reacts slower to lighting changes. All probes are updated when the grid scrolls", default='2', update=update_renderpath)
+    arm_ddgi_rays_source: EnumProperty(
+        items=[('Voxels', 'Voxels', 'Trace the probe rays through the voxelized scene'),
+               ('Hardware', 'Hardware Ray Tracing', 'Trace the probe rays and the reflections against the triangles with hardware ray queries (Vulkan, RTX class GPUs). Hits are lit by the scene lights with shadow rays. The scene is not voxelized, unless Trace Refraction needs it. Falls back to the voxels when unavailable')],
+        name="Rays", description="What the probe rays are traced against", default='Voxels', update=update_renderpath)
     arm_ddgi_ray_length: FloatProperty(name="Ray Length", description="Maximum distance of the probe rays, beyond it the environment is used. Rays also stop where the voxelized scene ends", default=32.0, min=0.5, max=1000.0, subtype='DISTANCE', update=update_renderpath)
     arm_ddgi_hysteresis: FloatProperty(name="Hysteresis", description="Weight of the previous frames in the probe update. Higher is more stable, lower reacts faster to lighting changes", default=0.97, min=0.0, max=0.995, update=update_renderpath)
     arm_ddgi_normal_bias: FloatProperty(name="Normal Bias", description="Offset of the shaded point along the surface normal before probe visibility is tested, against self shadowing and leaks. Doubles with each cascade", default=0.25, min=0.0, max=10.0, subtype='DISTANCE', update=update_renderpath)

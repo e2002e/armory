@@ -1869,6 +1869,9 @@ class ARM_PT_RenderPathGIDDGIPanel(bpy.types.Panel):
 
         col = layout.column()
         col.prop(rpdat, 'arm_voxelgi_diff', text="Intensity")
+        col.prop(rpdat, 'arm_ddgi_rays_source')
+        if rpdat.arm_ddgi_rays_source == 'Hardware':
+            col.label(text="Voxel Scene settings unused" + (" (except by Trace Refraction)" if rpdat.arm_voxelgi_refract else ""), icon='INFO')
         col.separator()
         col.prop(rpdat, 'arm_ddgi_cascades')
         col.prop(rpdat, 'arm_ddgi_probe_count')
@@ -1880,7 +1883,8 @@ class ARM_PT_RenderPathGIDDGIPanel(bpy.types.Panel):
         col.label(text=f"Covers {dims(s0)} m" + (f", up to {dims(s1)} m" if rpdat.arm_ddgi_cascades > 1 else ""))
         total = pc[0] * pc[1] * pc[2] * rpdat.arm_ddgi_cascades
         col.label(text=f"{total} probes, {total * int(rpdat.arm_ddgi_rays) // int(rpdat.arm_ddgi_update)} rays per frame")
-        if max(pc[0] * pc[1] * 16, pc[2] * rpdat.arm_ddgi_cascades * 16, total) > 16384:
+        per_cascade = pc[0] * pc[1] * pc[2]
+        if max(pc[0] * pc[1] * 16, pc[2] * rpdat.arm_ddgi_cascades * 16, per_cascade, int(rpdat.arm_ddgi_rays) * rpdat.arm_ddgi_cascades) > 16384:
             col.label(text="Probe textures exceed 16384 texels, reduce the probes", icon='ERROR')
 
         col.separator()

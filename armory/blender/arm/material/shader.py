@@ -450,6 +450,9 @@ class Shader:
             if a.startswith('float clipmaps['):
                 # std/conetrace.glsl declares it itself (directly or via std/light.glsl)
                 s += '#ifndef _ConetraceClipmaps\n#define _ConetraceClipmaps\nuniform ' + a + ';\n#endif\n'
+            elif a.startswith('float ddgiGrid['):
+                # std/ddgi.glsl declares it itself
+                s += '#ifndef _DDGIGrid\n#define _DDGIGrid\nuniform ' + a + ';\n#endif\n'
             else:
                 s += 'uniform ' + a + ';\n'
         for c in self.constants:

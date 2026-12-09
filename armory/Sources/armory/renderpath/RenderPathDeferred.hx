@@ -779,6 +779,24 @@ class RenderPathDeferred {
 
 		// Voxels
 		#if (rp_voxels != 'Off')
+		#if (rp_ddgi_rt && !arm_voxelgi_refract)
+		if (armory.data.Config.raw.rp_gi != false && DDGI.hardwareRays())
+		{
+			// Hardware rays: the probes and reflections trace the triangles, no
+			// voxels (unless the refraction traces them, see the #if)
+			if (iron.RenderPath.pre_clear == true) {
+				DDGI.reset = true;
+				iron.RenderPath.pre_clear = false;
+			}
+			DDGI.update();
+			if (iron.RenderPath.res_pre_clear == true) {
+				iron.RenderPath.res_pre_clear = false;
+				path.clearImage("voxels_diffuse", 0x00000000);
+				path.clearImage("voxels_specular", 0x00000000);
+			}
+		}
+		else
+		#end
 		if (armory.data.Config.raw.rp_gi != false)
 		{
 			var path = RenderPath.active;
@@ -936,6 +954,10 @@ class RenderPathDeferred {
 			#else
 			Inc.resolveDiffuse();
 			#end
+			#if rp_ddgi_rt
+			if (DDGI.hardwareRays()) DDGI.reflect();
+			else
+			#end
 			Inc.resolveSpecular();
 			path.bindTarget("voxels_diffuse", "voxels_diffuse");
 			path.bindTarget("voxels_specular", "voxels_specular");
@@ -1045,6 +1067,9 @@ class RenderPathDeferred {
 		#if rp_blending
 		{
 			path.setTarget("tex");
+			#if rp_ddgi
+			Inc.bindDDGI();
+			#end
 			path.drawMeshes("blend");
 		}
 		#end
@@ -1134,6 +1159,9 @@ class RenderPathDeferred {
 					#if (rp_voxels != "Off")
 					path.bindTarget("voxelsOut", "voxels");
 					path.bindTarget("voxelsSDF", "voxelsSDF");
+					#end
+					#if rp_ddgi
+					Inc.bindDDGI();
 					#end
 
 					#if rp_shadowmap

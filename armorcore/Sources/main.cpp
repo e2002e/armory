@@ -65,6 +65,14 @@ bool show_window = false;
 #include "worker.h"
 #endif
 
+#ifdef KINC_VULKAN
+extern "C" {
+void kinc_vulkan_request_device_extensions(const char **extensions, int count);
+bool kinc_vulkan_ray_query_supported(void);
+int kinc_vulkan_ray_query_create_mesh(const float *positions, int vertex_count, const uint32_t *indices, int index_count);
+void kinc_vulkan_ray_query_set_instances(const int *meshes, const float *transforms, const uint32_t *custom_indices, int count);
+}
+#endif
 #ifdef WITH_DLSS
 #include "dlss.h"
 #endif
@@ -237,6 +245,13 @@ namespace {
 		frame.samples_per_pixel = samples_per_pixel;
 		#ifdef WITH_DLSS
 		dlss_request_extensions();
+		#endif
+		#ifdef KINC_VULKAN
+		{
+			// Ray queries from compute shaders, enabled when the device has them (Krom.raytraceSupported)
+			const char *ray_query_extensions[] = {"VK_KHR_acceleration_structure", "VK_KHR_ray_query", "VK_KHR_deferred_host_operations"};
+			kinc_vulkan_request_device_extensions(ray_query_extensions, 3);
+		}
 		#endif
 		kinc_init(*title, width, height, &win, &frame);
 		#ifdef WITH_DLSS
@@ -1411,6 +1426,46 @@ namespace {
 		return (kinc_g4_render_target_t *)field->Value();
 	}
 	#endif
+
+	// Ray queries: Krom.raytraceSupported(): Bool
+	void krom_raytrace_supported(const FunctionCallbackInfo<Value> &args) {
+		HandleScope scope(args.GetIsolate());
+		#ifdef KINC_VULKAN
+		args.GetReturnValue().Set(Boolean::New(isolate, kinc_vulkan_ray_query_supported()));
+		#else
+		args.GetReturnValue().Set(Boolean::New(isolate, false));
+		#endif
+	}
+
+	// Krom.raytraceCreateMesh(positions: ArrayBuffer of xyz floats, indices: ArrayBuffer of uint32): Int (-1 on failure)
+	void krom_raytrace_create_mesh(const FunctionCallbackInfo<Value> &args) {
+		HandleScope scope(args.GetIsolate());
+		int id = -1;
+		#ifdef KINC_VULKAN
+		std::shared_ptr<BackingStore> positions = Local<ArrayBuffer>::Cast(args[0])->GetBackingStore();
+		std::shared_ptr<BackingStore> indices = Local<ArrayBuffer>::Cast(args[1])->GetBackingStore();
+		id = kinc_vulkan_ray_query_create_mesh((const float *)positions->Data(), int(positions->ByteLength() / 12), (const uint32_t *)indices->Data(),
+		                                       int(indices->ByteLength() / 4));
+		#endif
+		args.GetReturnValue().Set(Int32::New(isolate, id));
+	}
+
+	// Krom.raytraceSetInstances(meshes: ArrayBuffer of int32, transforms: ArrayBuffer of 12 floats each (row major 3x4),
+	//                           customIndices: ArrayBuffer of uint32, count: Int)
+	void krom_raytrace_set_instances(const FunctionCallbackInfo<Value> &args) {
+		HandleScope scope(args.GetIsolate());
+		#ifdef KINC_VULKAN
+		std::shared_ptr<BackingStore> meshes = Local<ArrayBuffer>::Cast(args[0])->GetBackingStore();
+		std::shared_ptr<BackingStore> transforms = Local<ArrayBuffer>::Cast(args[1])->GetBackingStore();
+		std::shared_ptr<BackingStore> custom = Local<ArrayBuffer>::Cast(args[2])->GetBackingStore();
+		int count = args[3]->Int32Value(isolate->GetCurrentContext()).FromJust();
+		int max = int(meshes->ByteLength() / 4);
+		if (count > max) count = max;
+		if (count > int(transforms->ByteLength() / 48)) count = int(transforms->ByteLength() / 48);
+		if (count > int(custom->ByteLength() / 4)) count = int(custom->ByteLength() / 4);
+		kinc_vulkan_ray_query_set_instances((const int *)meshes->Data(), (const float *)transforms->Data(), (const uint32_t *)custom->Data(), count);
+		#endif
+	}
 
 	// DLSS: Krom.dlssAvailable(): Bool
 	void krom_dlss_available(const FunctionCallbackInfo<Value> &args) {
@@ -2784,6 +2839,9 @@ namespace {
 		SET_FUNCTION_FAST(krom, "scissor", krom_scissor);
 		SET_FUNCTION_FAST(krom, "disableScissor", krom_disable_scissor);
 		SET_FUNCTION_FAST(krom, "renderTargetsInvertedY", krom_render_targets_inverted_y);
+		SET_FUNCTION(krom, "raytraceSupported", krom_raytrace_supported);
+		SET_FUNCTION(krom, "raytraceCreateMesh", krom_raytrace_create_mesh);
+		SET_FUNCTION(krom, "raytraceSetInstances", krom_raytrace_set_instances);
 		SET_FUNCTION(krom, "dlssAvailable", krom_dlss_available);
 		SET_FUNCTION(krom, "dlssRenderSize", krom_dlss_render_size);
 		SET_FUNCTION(krom, "dlssEvaluate", krom_dlss_evaluate);

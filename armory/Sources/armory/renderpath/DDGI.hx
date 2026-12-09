@@ -1,0 +1,594 @@
+package armory.renderpath;
+
+#if rp_ddgi
+
+import iron.RenderPath;
+import kha.arrays.Float32Array;
+import kha.compute.Compute;
+import kha.compute.ConstantLocation;
+import kha.compute.Shader;
+import kha.compute.TextureUnit;
+
+/**
+	Dynamic Diffuse Global Illumination (Majercik et al. 2019) on top of the
+	voxel GI clipmaps: probe rays are sphere traced through the voxel SDF and
+	radiance instead of hardware ray tracing. See Shaders/std/ddgi.glsl.
+
+	Per frame, after the voxels are updated: relocate, trace, blend; then
+	`resolve` writes the indirect diffuse of the visible surfaces into
+	"voxels_diffuse", read by deferred_light like the voxel diffuse resolve.
+
+	Cascades: Main.ddgiCascadeCount grids of the same probe count, each with
+	twice the spacing of the previous one, all following the camera.
+**/
+class DDGI {
+	static inline var IRR_TILE = 8; // DDGI_IRR_TILE
+	static inline var DEPTH_TILE = 16; // DDGI_DEPTH_TILE
+
+	/** First probe of each cascade grid, in integer probe coordinates of that cascade (xyz per cascade). **/
+	public static var grid = new Float32Array(Main.ddgiCascadeCount * 3);
+	static var gridPrev = new Float32Array(Main.ddgiCascadeCount * 3);
+	static var gridFar: Float32Array = null;
+	/** Throw away the probe history at the next update (first frame, voxels cleared). **/
+	public static var reset = true;
+	static var rotation = iron.math.Mat4.identity();
+	static var m = iron.math.Mat4.identity();
+
+	static var path: RenderPath;
+
+	static var shRelocate: Shader = null;
+	static var relocateSDF: TextureUnit;
+	static var relocateOffsets: TextureUnit;
+	static var relocateClipmaps: ConstantLocation;
+	static var relocateGrid: ConstantLocation;
+
+	static var shTrace: Shader = null;
+	static var traceVoxels: TextureUnit;
+	static var traceSDF: TextureUnit;
+	static var traceOffsets: TextureUnit;
+	static var traceRays: TextureUnit;
+	static var traceClipmaps: ConstantLocation;
+	static var traceGrid: ConstantLocation;
+	static var traceRotation: ConstantLocation;
+	static var traceStride: ConstantLocation;
+	static var traceCascade: ConstantLocation;
+	static var traceOffset: ConstantLocation;
+	static var traceEnvStrength: ConstantLocation;
+	#if arm_irradiance
+	static var traceShirr: ConstantLocation;
+	#end
+
+	#if rp_ddgi_rt
+	// Hardware ray queries (DDGIScene), used instead of shTrace when available
+	static var shTraceRT: Shader = null;
+	static var rtTriangles: TextureUnit;
+	static var rtInstances: TextureUnit;
+	static var rtLights: TextureUnit;
+	static var rtIrradiance: TextureUnit;
+	static var rtDepth: TextureUnit;
+	static var rtOffsets: TextureUnit;
+	static var rtRays: TextureUnit;
+	static var rtGrid: ConstantLocation;
+	static var rtRotation: ConstantLocation;
+	static var rtStride: ConstantLocation;
+	static var rtCascade: ConstantLocation;
+	static var rtOffset: ConstantLocation;
+	static var rtLightCount: ConstantLocation;
+	static var rtEnvStrength: ConstantLocation;
+	#if arm_irradiance
+	static var rtShirr: ConstantLocation;
+	#end
+
+	// Reflections traced in place of the voxel specular cones
+	static var shReflect: Shader = null;
+	static var refTriangles: TextureUnit;
+	static var refInstances: TextureUnit;
+	static var refLights: TextureUnit;
+	static var refIrradiance: TextureUnit;
+	static var refDepth: TextureUnit;
+	static var refOffsets: TextureUnit;
+	static var refGbufferD: TextureUnit;
+	static var refGbuffer0: TextureUnit;
+	static var refOut: TextureUnit;
+	static var refSSR: TextureUnit;
+	static var refGrid: ConstantLocation;
+	static var refInvVP: ConstantLocation;
+	static var refEye: ConstantLocation;
+	static var refResolution: ConstantLocation;
+	static var refFrame: ConstantLocation;
+	static var refLightCount: ConstantLocation;
+	static var refEnvStrength: ConstantLocation;
+	#if arm_irradiance
+	static var refShirr: ConstantLocation;
+	#end
+	#if arm_radiance
+	static var refRadiance: TextureUnit;
+	static var refNumMips: ConstantLocation;
+	#end
+	#end
+
+	static var shBlend: Shader = null;
+	static var blendRays: TextureUnit;
+	static var blendIrradiance: TextureUnit;
+	static var blendDepth: TextureUnit;
+	static var blendGrid: ConstantLocation;
+	static var blendGridPrev: ConstantLocation;
+	static var blendReset: ConstantLocation;
+	static var blendRotation: ConstantLocation;
+	static var blendStride: ConstantLocation;
+	static var blendCascade: ConstantLocation;
+	static var blendOffset: ConstantLocation;
+	static var blendRelocate: ConstantLocation;
+	static var blendOffsets: TextureUnit;
+
+	static var frame = 0;
+
+	static var shResolve: Shader = null;
+	static var resIrradiance: TextureUnit;
+	static var resDepth: TextureUnit;
+	static var resOffsets: TextureUnit;
+	static var resGbufferD: TextureUnit;
+	static var resGbuffer0: TextureUnit;
+	static var resGbuffer1: TextureUnit;
+	static var resGbuffer2: TextureUnit;
+	static var resOut: TextureUnit;
+	#if arm_brdf
+	static var resBrdf: TextureUnit;
+	#end
+	#if arm_radiance
+	static var resRadiance: TextureUnit;
+	static var resNumMips: ConstantLocation;
+	#end
+	static var resGrid: ConstantLocation;
+	static var resInvVP: ConstantLocation;
+	static var resEye: ConstantLocation;
+	static var resResolution: ConstantLocation;
+	static var resEnvStrength: ConstantLocation;
+	#if arm_irradiance
+	static var resShirr: ConstantLocation;
+	#end
+	#if arm_envcol
+	static var resBackgroundCol: ConstantLocation;
+	#end
+
+	/** Probes of one cascade. **/
+	public static inline function probeCount(): Int {
+		return Main.ddgiProbeCountX * Main.ddgiProbeCountY * Main.ddgiProbeCountZ;
+	}
+
+	public static inline function cascadeSpacing(c: Int): Float {
+		return Main.ddgiSpacing * (1 << c);
+	}
+
+	public static function init(_path: RenderPath) {
+		path = _path;
+		var tilesX = Main.ddgiProbeCountX * Main.ddgiProbeCountY;
+		var tilesY = Main.ddgiProbeCountZ * Main.ddgiCascadeCount; // cascades stacked vertically
+		createImage("ddgi_irradiance", tilesX * IRR_TILE, tilesY * IRR_TILE);
+		createImage("ddgi_depth", tilesX * DEPTH_TILE, tilesY * DEPTH_TILE);
+		// One row per probe of a cascade, the cascades side by side
+		createImage("ddgi_rays", Main.ddgiRaysPerProbe * Main.ddgiCascadeCount, probeCount());
+		createImage("ddgi_offsets", tilesX, tilesY);
+	}
+
+	static function createImage(name: String, width: Int, height: Int) {
+		var t = new iron.RenderPath.RenderTargetRaw();
+		t.name = name;
+		t.width = width;
+		t.height = height;
+		t.format = "RGBA64";
+		t.mipmaps = false;
+		t.is_image = true;
+		path.createRenderTarget(t);
+	}
+
+	static function getShaders() {
+		if (shRelocate != null) return;
+
+		shRelocate = path.getComputeShader("ddgi_relocate");
+		relocateSDF = shRelocate.getTextureUnit("voxelsSDF");
+		relocateOffsets = shRelocate.getTextureUnit("ddgiOffsets");
+		relocateClipmaps = shRelocate.getConstantLocation("clipmaps");
+		relocateGrid = shRelocate.getConstantLocation("ddgiGrid");
+
+		shTrace = path.getComputeShader("ddgi_trace");
+		traceVoxels = shTrace.getTextureUnit("voxels");
+		traceSDF = shTrace.getTextureUnit("voxelsSDF");
+		traceOffsets = shTrace.getTextureUnit("ddgiOffsets");
+		traceRays = shTrace.getTextureUnit("ddgiRays");
+		traceClipmaps = shTrace.getConstantLocation("clipmaps");
+		traceGrid = shTrace.getConstantLocation("ddgiGrid");
+		traceCascade = shTrace.getConstantLocation("ddgiCascade");
+		traceRotation = shTrace.getConstantLocation("ddgiRayRotation");
+		traceStride = shTrace.getConstantLocation("ddgiUpdateStride");
+		traceOffset = shTrace.getConstantLocation("ddgiUpdateOffset");
+		traceEnvStrength = shTrace.getConstantLocation("envmapStrength");
+		#if arm_irradiance
+		traceShirr = shTrace.getConstantLocation("shirr");
+		#end
+
+		#if rp_ddgi_rt
+		DDGIScene.init();
+		if (DDGIScene.supported) {
+			shTraceRT = path.getComputeShader("ddgi_trace_rt");
+			rtTriangles = shTraceRT.getTextureUnit("ddgiTriangles");
+			rtInstances = shTraceRT.getTextureUnit("ddgiInstances");
+			rtLights = shTraceRT.getTextureUnit("ddgiLights");
+			rtIrradiance = shTraceRT.getTextureUnit("ddgiIrradiance");
+			rtDepth = shTraceRT.getTextureUnit("ddgiDepth");
+			rtOffsets = shTraceRT.getTextureUnit("ddgiOffsets");
+			rtRays = shTraceRT.getTextureUnit("ddgiRays");
+			rtGrid = shTraceRT.getConstantLocation("ddgiGrid");
+			rtRotation = shTraceRT.getConstantLocation("ddgiRayRotation");
+			rtStride = shTraceRT.getConstantLocation("ddgiUpdateStride");
+			rtCascade = shTraceRT.getConstantLocation("ddgiCascade");
+			rtOffset = shTraceRT.getConstantLocation("ddgiUpdateOffset");
+			rtLightCount = shTraceRT.getConstantLocation("ddgiLightCount");
+			rtEnvStrength = shTraceRT.getConstantLocation("envmapStrength");
+			#if arm_irradiance
+			rtShirr = shTraceRT.getConstantLocation("shirr");
+			#end
+
+			shReflect = path.getComputeShader("ddgi_reflect_rt");
+			refTriangles = shReflect.getTextureUnit("ddgiTriangles");
+			refInstances = shReflect.getTextureUnit("ddgiInstances");
+			refLights = shReflect.getTextureUnit("ddgiLights");
+			refIrradiance = shReflect.getTextureUnit("ddgiIrradiance");
+			refDepth = shReflect.getTextureUnit("ddgiDepth");
+			refOffsets = shReflect.getTextureUnit("ddgiOffsets");
+			refGbufferD = shReflect.getTextureUnit("gbufferD");
+			refGbuffer0 = shReflect.getTextureUnit("gbuffer0");
+			refOut = shReflect.getTextureUnit("voxels_specular");
+			refSSR = shReflect.getTextureUnit("ssrFallback");
+			refGrid = shReflect.getConstantLocation("ddgiGrid");
+			refInvVP = shReflect.getConstantLocation("InvVP");
+			refEye = shReflect.getConstantLocation("eye");
+			refResolution = shReflect.getConstantLocation("postprocess_resolution");
+			refFrame = shReflect.getConstantLocation("ddgiFrame");
+			refLightCount = shReflect.getConstantLocation("ddgiLightCount");
+			refEnvStrength = shReflect.getConstantLocation("envmapStrength");
+			#if arm_irradiance
+			refShirr = shReflect.getConstantLocation("shirr");
+			#end
+			#if arm_radiance
+			refRadiance = shReflect.getTextureUnit("senvmapRadiance");
+			refNumMips = shReflect.getConstantLocation("envmapNumMipmaps");
+			#end
+		}
+		#end
+
+		shBlend = path.getComputeShader("ddgi_blend");
+		blendRays = shBlend.getTextureUnit("ddgiRays");
+		blendIrradiance = shBlend.getTextureUnit("ddgiIrradiance");
+		blendDepth = shBlend.getTextureUnit("ddgiDepth");
+		blendGrid = shBlend.getConstantLocation("ddgiGrid");
+		blendGridPrev = shBlend.getConstantLocation("ddgiGridPrev");
+		blendCascade = shBlend.getConstantLocation("ddgiCascade");
+		blendReset = shBlend.getConstantLocation("ddgiReset");
+		blendRotation = shBlend.getConstantLocation("ddgiRayRotation");
+		blendStride = shBlend.getConstantLocation("ddgiUpdateStride");
+		blendOffset = shBlend.getConstantLocation("ddgiUpdateOffset");
+		blendRelocate = shBlend.getConstantLocation("ddgiRelocate");
+		blendOffsets = shBlend.getTextureUnit("ddgiOffsets");
+
+		shResolve = path.getComputeShader("ddgi_resolve");
+		resIrradiance = shResolve.getTextureUnit("ddgiIrradiance");
+		resDepth = shResolve.getTextureUnit("ddgiDepth");
+		resOffsets = shResolve.getTextureUnit("ddgiOffsets");
+		resGbufferD = shResolve.getTextureUnit("gbufferD");
+		resGbuffer0 = shResolve.getTextureUnit("gbuffer0");
+		resGbuffer1 = shResolve.getTextureUnit("gbuffer1");
+		resGbuffer2 = shResolve.getTextureUnit("gbuffer2");
+		resOut = shResolve.getTextureUnit("voxels_diffuse");
+		#if arm_brdf
+		resBrdf = shResolve.getTextureUnit("senvmapBrdf");
+		#end
+		#if arm_radiance
+		resRadiance = shResolve.getTextureUnit("senvmapRadiance");
+		resNumMips = shResolve.getConstantLocation("envmapNumMipmaps");
+		#end
+		resGrid = shResolve.getConstantLocation("ddgiGrid");
+		resInvVP = shResolve.getConstantLocation("InvVP");
+		resEye = shResolve.getConstantLocation("eye");
+		resResolution = shResolve.getConstantLocation("postprocess_resolution");
+		resEnvStrength = shResolve.getConstantLocation("envmapStrength");
+		#if arm_irradiance
+		resShirr = shResolve.getConstantLocation("shirr");
+		#end
+		#if arm_envcol
+		resBackgroundCol = shResolve.getConstantLocation("backgroundCol");
+		#end
+	}
+
+	/** Probe atlases must be filtered: their 1 texel borders make bilinear filtering wrap like the octahedral map. **/
+	public static function setAtlasSampler(unit: TextureUnit) {
+		Compute.setTextureParameters(unit, kha.graphics4.TextureAddressing.Clamp, kha.graphics4.TextureAddressing.Clamp,
+			kha.graphics4.TextureFilter.LinearFilter, kha.graphics4.TextureFilter.LinearFilter, kha.graphics4.MipMapFilter.NoMipFilter);
+	}
+
+	static function clipmapsArray(): Float32Array {
+		var clipmaps = iron.RenderPath.clipmaps;
+		var fa = new Float32Array(Main.voxelgiClipmapCount * 10);
+		for (i in 0...Main.voxelgiClipmapCount) {
+			fa[i * 10] = clipmaps[i].voxelSize;
+			fa[i * 10 + 1] = clipmaps[i].extents.x;
+			fa[i * 10 + 2] = clipmaps[i].extents.y;
+			fa[i * 10 + 3] = clipmaps[i].extents.z;
+			fa[i * 10 + 4] = clipmaps[i].center.x;
+			fa[i * 10 + 5] = clipmaps[i].center.y;
+			fa[i * 10 + 6] = clipmaps[i].center.z;
+			fa[i * 10 + 7] = clipmaps[i].offset_prev.x;
+			fa[i * 10 + 8] = clipmaps[i].offset_prev.y;
+			fa[i * 10 + 9] = clipmaps[i].offset_prev.z;
+		}
+		return fa;
+	}
+
+	/**
+		Grid minimum given to voxel_temporal, which bounces the previous frame's
+		probe irradiance: far away while the probes hold no data yet, so that
+		the voxels fall back to the environment.
+	**/
+	public static function voxelGrid(): Float32Array {
+		if (!reset) return grid;
+		if (gridFar == null) {
+			gridFar = new Float32Array(Main.ddgiCascadeCount * 3);
+			for (i in 0...gridFar.length) gridFar[i] = 1e6;
+		}
+		return gridFar;
+	}
+
+	/**
+		Whether the probes are traced with hardware rays: then nothing reads
+		the voxels, and the render path skips voxelizing the scene. Also the
+		reflections are traced (reflect) instead of cone traced.
+	**/
+	public static function hardwareRays(): Bool {
+		#if rp_ddgi_rt
+		getShaders();
+		return DDGIScene.supported;
+		#else
+		return false;
+		#end
+	}
+
+	/** Probe update: run after the voxels and their SDF are updated (with voxel rays). **/
+	public static function update() {
+		getShaders();
+		var rts = path.renderTargets;
+		var camera = iron.Scene.active.camera;
+
+		// Each cascade grid is centered on the camera, snapped to its probe
+		// spacing. Probes are stored at their grid coordinate
+		// modulo the probe count, so scrolling only resets the probes that
+		// enter the grid.
+		for (i in 0...grid.length) gridPrev[i] = grid[i];
+		for (c in 0...Main.ddgiCascadeCount) {
+			var s = cascadeSpacing(c);
+			// floor(x / s + 0.5) - n / 2: the camera is inside the central probe cell
+			grid[c * 3] = Math.floor(camera.transform.worldx() / s + 0.5) - Std.int(Main.ddgiProbeCountX / 2);
+			grid[c * 3 + 1] = Math.floor(camera.transform.worldy() / s + 0.5) - Std.int(Main.ddgiProbeCountY / 2);
+			grid[c * 3 + 2] = Math.floor(camera.transform.worldz() / s + 0.5) - Std.int(Main.ddgiProbeCountZ / 2);
+		}
+
+		// Uniformly random rotation of the ray directions (Shoemake)
+		var u1 = Math.random(), u2 = Math.random() * Math.PI * 2.0, u3 = Math.random() * Math.PI * 2.0;
+		var a = Math.sqrt(1.0 - u1), b = Math.sqrt(u1);
+		rotation.fromQuat(new iron.math.Quat(a * Math.sin(u2), a * Math.cos(u2), b * Math.sin(u3), b * Math.cos(u3)));
+
+		var world = iron.Scene.active.world;
+		var rt = false;
+		#if rp_ddgi_rt
+		rt = DDGIScene.supported;
+		if (rt) DDGIScene.update();
+		#end
+		var clipmaps = rt ? null : clipmapsArray();
+
+		if (rt) {
+			// Relocated from the ray hits in ddgi_blend, the offsets persist
+			if (reset) path.clearImage("ddgi_offsets", 0x00000000);
+		}
+		else {
+		// Relocation, all cascades at once (z runs over the probe rows of every cascade)
+		Compute.setShader(shRelocate);
+		Compute.setSampledTexture(relocateSDF, rts.get("voxelsSDF").image);
+		Compute.setTexture(relocateOffsets, rts.get("ddgi_offsets").image, kha.compute.Access.Write);
+		Compute.setFloats(relocateClipmaps, clipmaps);
+		Compute.setFloats(relocateGrid, grid);
+		Compute.compute(Std.int((Main.ddgiProbeCountX + 3) / 4), Std.int((Main.ddgiProbeCountY + 3) / 4), Std.int((Main.ddgiProbeCountZ * Main.ddgiCascadeCount + 3) / 4));
+		}
+
+		// Amortization: each frame only every stride-th probe of a cascade is
+		// traced and blended. A cascade is updated entirely when its grid
+		// scrolled, so that the probes entering it never show the data of the
+		// slot's previous probe.
+		frame++;
+		for (c in 0...Main.ddgiCascadeCount) {
+			var scrolled = grid[c * 3] != gridPrev[c * 3] || grid[c * 3 + 1] != gridPrev[c * 3 + 1] || grid[c * 3 + 2] != gridPrev[c * 3 + 2];
+			var stride = (reset || scrolled) ? 1 : Main.ddgiUpdateStride;
+			var offset = stride == 1 ? 0 : frame % stride;
+			var updated = Std.int((probeCount() + stride - 1) / stride);
+
+			// Rays
+			#if rp_ddgi_rt
+			if (rt) {
+				Compute.setShader(shTraceRT);
+				Compute.setSampledTexture(rtTriangles, DDGIScene.triangles);
+				Compute.setSampledTexture(rtInstances, DDGIScene.instances);
+				Compute.setSampledTexture(rtLights, DDGIScene.lights);
+				Compute.setSampledTexture(rtIrradiance, rts.get("ddgi_irradiance").image);
+				Compute.setSampledTexture(rtDepth, rts.get("ddgi_depth").image);
+				Compute.setSampledTexture(rtOffsets, rts.get("ddgi_offsets").image);
+				setAtlasSampler(rtIrradiance);
+				setAtlasSampler(rtDepth);
+				Compute.setTexture(rtRays, rts.get("ddgi_rays").image, kha.compute.Access.Write);
+				Compute.setFloats(rtGrid, grid);
+				Compute.setMatrix(rtRotation, rotation.self);
+				Compute.setInt(rtCascade, c);
+				Compute.setInt(rtStride, stride);
+				Compute.setInt(rtOffset, offset);
+				Compute.setInt(rtLightCount, DDGIScene.lightCount);
+				Compute.setFloat(rtEnvStrength, world == null ? 0.0 : world.probe.raw.strength);
+				#if arm_irradiance
+				Compute.setFloats(rtShirr, world == null ? iron.data.WorldData.getEmptyIrradiance() : world.probe.irradiance);
+				#end
+				Compute.compute(Std.int((Main.ddgiRaysPerProbe + 31) / 32), updated, 1);
+			}
+			else
+			#end
+			{
+			Compute.setShader(shTrace);
+			Compute.setSampledTexture(traceVoxels, rts.get("voxelsOut").image);
+			Compute.setSampledTexture(traceSDF, rts.get("voxelsSDF").image);
+			Compute.setSampledTexture(traceOffsets, rts.get("ddgi_offsets").image);
+			Compute.setTexture(traceRays, rts.get("ddgi_rays").image, kha.compute.Access.Write);
+			Compute.setFloats(traceClipmaps, clipmaps);
+			Compute.setFloats(traceGrid, grid);
+			Compute.setMatrix(traceRotation, rotation.self);
+			Compute.setInt(traceCascade, c);
+			Compute.setInt(traceStride, stride);
+			Compute.setInt(traceOffset, offset);
+			Compute.setFloat(traceEnvStrength, world == null ? 0.0 : world.probe.raw.strength);
+			#if arm_irradiance
+			Compute.setFloats(traceShirr, world == null ? iron.data.WorldData.getEmptyIrradiance() : world.probe.irradiance);
+			#end
+			Compute.compute(Std.int((Main.ddgiRaysPerProbe + 31) / 32), updated, 1);
+			}
+
+			// Irradiance and distance maps
+			Compute.setShader(shBlend);
+			Compute.setTexture(blendRays, rts.get("ddgi_rays").image, kha.compute.Access.Read);
+			Compute.setTexture(blendIrradiance, rts.get("ddgi_irradiance").image, kha.compute.Access.ReadWrite);
+			Compute.setTexture(blendDepth, rts.get("ddgi_depth").image, kha.compute.Access.ReadWrite);
+			Compute.setFloats(blendGrid, grid);
+			Compute.setFloats(blendGridPrev, gridPrev);
+			Compute.setInt(blendReset, reset ? 1 : 0);
+			Compute.setMatrix(blendRotation, rotation.self);
+			Compute.setInt(blendCascade, c);
+			Compute.setInt(blendStride, stride);
+			Compute.setInt(blendOffset, offset);
+			Compute.setInt(blendRelocate, rt ? 1 : 0);
+			Compute.setTexture(blendOffsets, rts.get("ddgi_offsets").image, kha.compute.Access.ReadWrite);
+			Compute.compute(updated, 1, 1);
+		}
+
+		reset = false;
+	}
+
+	/** Indirect diffuse of the visible surfaces, into "voxels_diffuse". **/
+	public static function resolve() {
+		var rts = path.renderTargets;
+		var camera = iron.Scene.active.camera;
+		var world = iron.Scene.active.world;
+
+		Compute.setShader(shResolve);
+		Compute.setSampledTexture(resIrradiance, rts.get("ddgi_irradiance").image);
+		Compute.setSampledTexture(resDepth, rts.get("ddgi_depth").image);
+		setAtlasSampler(resIrradiance);
+		setAtlasSampler(resDepth);
+		Compute.setSampledTexture(resOffsets, rts.get("ddgi_offsets").image);
+		Compute.setSampledTexture(resGbufferD, rts.get("half").image);
+		Compute.setSampledTexture(resGbuffer0, rts.get("gbuffer0").image);
+		Compute.setSampledTexture(resGbuffer1, rts.get("gbuffer1").image);
+		#if rp_gbuffer2
+		Compute.setSampledTexture(resGbuffer2, rts.get("gbuffer2").image);
+		#end
+		Compute.setTexture(resOut, rts.get("voxels_diffuse").image, kha.compute.Access.Write);
+		#if arm_brdf
+		Compute.setSampledTexture(resBrdf, iron.Scene.active.embedded.get("brdf.png"));
+		#end
+		#if arm_radiance
+		Compute.setSampledTexture(resRadiance, world.probe.radiance);
+		Compute.setFloat(resNumMips, world != null ? world.probe.raw.radiance_mipmaps + 1 - 2 : 1);
+		#end
+
+		Compute.setFloats(resGrid, grid);
+
+		m.setFrom(camera.V);
+		m.multmat(camera.P);
+		m.getInverse(m);
+		Compute.setMatrix(resInvVP, m.self);
+		Compute.setFloat3(resEye, camera.transform.worldx(), camera.transform.worldy(), camera.transform.worldz());
+
+		var target = rts.get("voxels_diffuse").image;
+		Compute.setFloat2(resResolution, target.width, target.height);
+
+		Compute.setFloat(resEnvStrength, world == null ? 0.0 : world.probe.raw.strength);
+		#if arm_irradiance
+		Compute.setFloats(resShirr, world == null ? iron.data.WorldData.getEmptyIrradiance() : world.probe.irradiance);
+		#end
+		#if arm_envcol
+		var x = 0.0, y = 0.0, z = 0.0;
+		if (camera.data.raw.clear_color != null) {
+			x = camera.data.raw.clear_color[0];
+			y = camera.data.raw.clear_color[1];
+			z = camera.data.raw.clear_color[2];
+		}
+		Compute.setFloat3(resBackgroundCol, x, y, z);
+		#end
+
+		Compute.compute(Std.int((target.width + 7) / 8), Std.int((target.height + 7) / 8), 1);
+	}
+
+	#if rp_ddgi_rt
+	/** Specular radiance of the visible surfaces, into "voxels_specular" (in place of Inc.resolveSpecular). **/
+	public static function reflect() {
+		var rts = path.renderTargets;
+		var camera = iron.Scene.active.camera;
+		var world = iron.Scene.active.world;
+
+		Compute.setShader(shReflect);
+		Compute.setSampledTexture(refTriangles, DDGIScene.triangles);
+		Compute.setSampledTexture(refInstances, DDGIScene.instances);
+		Compute.setSampledTexture(refLights, DDGIScene.lights);
+		Compute.setSampledTexture(refIrradiance, rts.get("ddgi_irradiance").image);
+		Compute.setSampledTexture(refDepth, rts.get("ddgi_depth").image);
+		setAtlasSampler(refIrradiance);
+		setAtlasSampler(refDepth);
+		Compute.setSampledTexture(refOffsets, rts.get("ddgi_offsets").image);
+		Compute.setSampledTexture(refGbufferD, rts.get("half").image);
+		Compute.setSampledTexture(refGbuffer0, rts.get("gbuffer0").image);
+		#if rp_ssr_voxel_fallback
+		Compute.setSampledTexture(refSSR, rts.get("ssr_fallback").image);
+		#end
+		Compute.setTexture(refOut, rts.get("voxels_specular").image, kha.compute.Access.Write);
+
+		Compute.setFloats(refGrid, grid);
+		m.setFrom(camera.V);
+		m.multmat(camera.P);
+		m.getInverse(m);
+		Compute.setMatrix(refInvVP, m.self);
+		Compute.setFloat3(refEye, camera.transform.worldx(), camera.transform.worldy(), camera.transform.worldz());
+		var target = rts.get("voxels_specular").image;
+		Compute.setFloat2(refResolution, target.width, target.height);
+		Compute.setInt(refFrame, frame);
+		Compute.setInt(refLightCount, DDGIScene.lightCount);
+		Compute.setFloat(refEnvStrength, world == null ? 0.0 : world.probe.raw.strength);
+		#if arm_irradiance
+		Compute.setFloats(refShirr, world == null ? iron.data.WorldData.getEmptyIrradiance() : world.probe.irradiance);
+		#end
+		#if arm_radiance
+		if (world != null) {
+			Compute.setSampledTexture(refRadiance, world.probe.radiance);
+			Compute.setTextureParameters(refRadiance, kha.graphics4.TextureAddressing.Repeat, kha.graphics4.TextureAddressing.Clamp,
+				kha.graphics4.TextureFilter.LinearFilter, kha.graphics4.TextureFilter.LinearFilter, kha.graphics4.MipMapFilter.LinearMipFilter);
+			Compute.setInt(refNumMips, world.probe.raw.radiance_mipmaps + 1 - 2);
+		}
+		#end
+
+		Compute.compute(Std.int((target.width + 7) / 8), Std.int((target.height + 7) / 8), 1);
+	}
+	#end
+
+	#if rp_ddgi_debug
+	/** Draws the probes into the bound target ("tex"), needs the depth buffer unbound. **/
+	public static function drawDebug() {
+		path.bindTarget("_main", "gbufferD");
+		path.bindTarget("ddgi_irradiance", "ddgiIrradiance");
+		path.bindTarget("ddgi_offsets", "ddgiOffsets");
+		path.drawShader("shader_datas/ddgi_debug/ddgi_debug");
+	}
+	#end
+}
+
+#end

@@ -736,7 +736,28 @@ def make_forward_base(con_mesh, parse_opacity=False, transluc_pass=False):
     # The voxel traces offset their dither pattern by the velocity, which only exists with TAA/motion blur
     velocity = 'velocity' if frag.contains('vec2 velocity =') else 'vec2(0.0)'
 
-    if '_VoxelGI' in wrd.world_defs:
+    if '_DDGI' in wrd.world_defs:
+        # Probe irradiance as in ddgi_resolve (the deferred surfaces): it
+        # replaces the diffuse environment inside the probe grid
+        frag.add_include('std/ddgi_sample.glsl')
+        frag.add_uniform('sampler2D ddgiIrradiance')
+        frag.add_uniform('sampler2D ddgiDepth')
+        frag.add_uniform('sampler2D ddgiOffsets')
+        frag.add_uniform('float ddgiGrid[ddgiCascadeCount * 3]', '_ddgiGrid')
+        frag.write('float ddgiWeight;')
+        frag.write('vec4 ddgiIrr = ddgiSampleIrradiance(wposition, n, vVec, ddgiIrradiance, ddgiDepth, ddgiOffsets, ddgiWeight);')
+        frag.write('indirect = mix(envl, ddgiIrr.rgb * albedo * (1.0 - F) * occlusion, ddgiWeight) * voxelgiDiff;')
+        frag.write('if (roughness < 1.0 && specular > 0.0) {')
+        if '_DDGIRT' in wrd.world_defs:
+            # Nothing voxelized with hardware rays: the probes around the
+            # reflection direction, a blurred reflection
+            frag.write('    float ddgiSpecWeight;')
+            frag.write('    vec4 ddgiSpec = ddgiSampleIrradiance(wposition, reflect(-vVec, n), vVec, ddgiIrradiance, ddgiDepth, ddgiOffsets, ddgiSpecWeight);')
+            frag.write('    indirect += ddgiSpec.rgb * F * ddgiSpecWeight * ddgiWeight * voxelgiRefl;')
+        else:
+            frag.write('    indirect += traceSpecular(wposition, n, voxels, voxelsSDF, vVec, roughness * roughness, clipmaps, gl_FragCoord.xy, ' + velocity + ').rgb * F * voxelgiRefl;')
+        frag.write('}')
+    elif '_VoxelGI' in wrd.world_defs:
         frag.write('vec4 diffuse_indirect = traceDiffuse(wposition, n, voxels, clipmaps);')
         frag.write('indirect = (diffuse_indirect.rgb * albedo * (1.0 - F) + envl * (1.0 - diffuse_indirect.a)) * voxelgiDiff;')
         frag.write('if (roughness < 1.0 && specular > 0.0) {')

@@ -2508,6 +2508,13 @@ Make sure the mesh only has tris/quads.""")
 
             o['contexts'] = []
 
+            if rpdat.rp_voxels == 'DDGI' and rpdat.arm_ddgi_rays_source == 'Hardware':
+                # Shading of the hardware traced probe rays (DDGIScene.hx)
+                import arm.material.ddgi_colors as ddgi_colors
+                albedo, emission = ddgi_colors.material_colors(material)
+                o['ddgi_albedo'] = list(albedo)
+                o['ddgi_emission'] = list(emission)
+
             mat_users = self.material_to_object_dict
             mat_armusers = self.material_to_arm_object_dict
             sd, rpasses, needs_sss = make_material.parse(material, o, mat_users, mat_armusers)
