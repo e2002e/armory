@@ -1821,7 +1821,10 @@ class ARM_PT_RenderPathGIConeTracingPanel(bpy.types.Panel):
     @classmethod
     def poll(cls, context):
         rpdat = _get_rpdat()
-        return rpdat is not None and rpdat.rp_voxels != 'Off'
+        # No cones with DDGI hardware rays: the settings that still apply are
+        # in the DDGI Probes panel
+        return rpdat is not None and rpdat.rp_voxels != 'Off' and \
+            not (rpdat.rp_voxels == 'DDGI' and rpdat.arm_ddgi_rays_source == 'Hardware')
 
     def draw_header(self, context):
         rpdat = _get_rpdat()
@@ -1872,6 +1875,14 @@ class ARM_PT_RenderPathGIDDGIPanel(bpy.types.Panel):
         col.prop(rpdat, 'arm_ddgi_rays_source')
         if rpdat.arm_ddgi_rays_source == 'Hardware':
             col.label(text="Voxel Scene settings unused", icon='INFO')
+            # Hardware rays also trace the reflections and refraction
+            col.separator()
+            col.prop(rpdat, 'arm_voxelgi_occ', text="Occlusion")
+            col.prop(rpdat, 'arm_voxelgi_spec', text="Reflections")
+            col.prop(rpdat, 'arm_voxelgi_refract', text="Trace Refraction")
+            sub = col.column()
+            sub.enabled = rpdat.arm_voxelgi_refract
+            sub.prop(rpdat, 'arm_voxelgi_refr', text="Refraction")
         col.separator()
         col.prop(rpdat, 'arm_ddgi_cascades')
         col.prop(rpdat, 'arm_ddgi_probe_count')

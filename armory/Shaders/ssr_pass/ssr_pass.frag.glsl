@@ -134,6 +134,12 @@ vec4 rayCast(const vec3 dir) {
 			vec3 crossing = hitCoord;
 			vec4 hit = binarySearch(rayStep, thickness);
 			if (hit.w > 0.0) return hit;
+			#ifdef _DDGIRT
+			// Passed behind an object: what is there is unknown to the depth
+			// buffer (the back of the object), marching on would find what is
+			// behind it instead. A miss, the hardware rays take over
+			return vec4(0.0);
+			#endif
 			hitCoord = crossing;
 		}
 		behind = ddepth > 0.0;

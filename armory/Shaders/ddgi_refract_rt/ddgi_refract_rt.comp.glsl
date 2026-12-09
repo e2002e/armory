@@ -210,11 +210,22 @@ void main() {
 		}
 		if (!done) radiance = environment(dir, roughness);
 
+		// One ray per pixel and frame: a ray reaching something far brighter
+		// than what is around (a lamp, the sky through a rough surface) flashes
+		// for a frame. Bound it by the background behind the surface and the
+		// screen space result
+		vec3 behind = textureLod(background, uv, 0.0).rgb;
+		const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+		float lumRef = max(dot(behind, lw), dot(refractionCol, lw) * step(0.01, conf));
+		float lumBound = 3.0 * lumRef + 0.05;
+		float lumRad = dot(radiance, lw);
+		if (lumRad > lumBound) radiance *= lumBound / lumRad;
+
 		// Beer-Lambert absorption, as in ssrefr_pass: the opacity gives the
 		// transmission through one unit of the medium
 		float transmission = clamp(1.0 - opac, 0.001, 1.0);
 		float absorption = -log(transmission) * ss_refractionAbsorption;
-		refractionCol = mix(radiance * exp(-absorption * travelled), refractionCol, conf);
+		refractionCol = mix(radiance * exp(-absorption * travelled) * voxelgiRefr, refractionCol, conf);
 	}
 
 	// Composite as ssrefr_resolve
@@ -227,6 +238,9 @@ void main() {
 	vec3 F = f0;
 	#endif
 	vec3 intensity = clamp((1.0 - opac) * (1.0 - F), 0.0, 1.0);
+	// A NaN written into tex would reach the next frames through the lit
+	// image the reflections reuse
+	if (any(isnan(refractionCol)) || any(isinf(refractionCol))) refractionCol = vec3(0.0);
 	vec3 color = textureLod(tex1, uv, 0.0).rgb;
 	imageStore(tex, ivec2(pixel), vec4(mix(refractionCol * intensity, color, opac), 1.0));
 }

@@ -53,9 +53,14 @@ uvec3 pcg3d(uvec3 v) {
 	return v;
 }
 
+// Pairs of frames share the random numbers of a pixel, offset by half on the
+// odd frame: the two frames ddgi_reflect_temporal averages sample the lobe in
+// complementary halves (opposite azimuth) instead of at random, and the
+// pattern changes every other frame only
 vec2 noise2(const vec2 pixel) {
-	uvec3 h = pcg3d(uvec3(uvec2(pixel), uint(ddgiFrame)));
-	return vec2(h.xy) * (1.0 / 4294967296.0);
+	uvec3 h = pcg3d(uvec3(uvec2(pixel), uint(ddgiFrame) >> 1u));
+	vec2 u = vec2(h.xy) * (1.0 / 4294967296.0);
+	return (ddgiFrame & 1) != 0 ? fract(u + vec2(0.5, 0.5)) : u;
 }
 
 void main() {
@@ -106,6 +111,7 @@ void main() {
 		conf = confSum / 25.0;
 		vec4 own = textureLod(ssrFallback, uv, 0.0);
 		ssrCol = own.a > 0.5 ? own.rgb : ssrSum / max(confSum, 1e-4);
+		if (any(isnan(ssrCol)) || any(isinf(ssrCol))) { ssrCol = vec3(0.0); conf = 0.0; }
 		if (conf >= 0.99) {
 			imageStore(voxels_specular, ivec2(pixel), vec4(ssrCol, 1.0));
 			return;
@@ -173,7 +179,21 @@ void main() {
 					// The same surface: within the depth error of the
 					// half resolution, farthest of 2x2 depth
 					float tolerance = 0.05 + 0.02 * distance(eye, hit);
-					if (distance(S, hit) < tolerance) traced = textureLod(ssrPrev, suv, 0.0).rgb;
+					if (distance(S, hit) < tolerance) {
+						// The lit image already holds the reflections of the
+						// previous frame: reflected again through F, close to 1
+						// on metals and at grazing angles, they feed back and
+						// run away. Keep the screen color (shadows, textures,
+						// specular) but bound it by the probe shading of the
+						// hit, which does not depend on the previous frame
+						vec3 screen = textureLod(ssrPrev, suv, 0.0).rgb;
+						float lumScreen = dot(screen, vec3(0.2126, 0.7152, 0.0722));
+						float lumBound = 2.0 * dot(traced, vec3(0.2126, 0.7152, 0.0722)) + 0.05;
+						// A NaN in the lit image (uninitialized at start) would
+						// sustain itself through this loop
+						if (!any(isnan(screen)) && !any(isinf(screen)))
+							traced = lumScreen > lumBound ? screen * (lumBound / lumScreen) : screen;
+					}
 				}
 			}
 		}
@@ -189,6 +209,7 @@ void main() {
 	#ifdef _SSRVoxelFallback
 	color = mix(color, ssrCol, conf);
 	#endif
+	if (any(isnan(color)) || any(isinf(color))) color = blurred;
 
 	imageStore(voxels_specular, ivec2(pixel), vec4(color, 1.0));
 }
