@@ -71,6 +71,16 @@
 			"texture_params": [],
 			"vertex_shader": "../include/pass.vert.glsl",
 			"fragment_shader": "ssr_temporal.frag.glsl"
+		},
+		{
+			"name": "ssr_glass",
+			"depth_write": false,
+			"compare_mode": "always",
+			"cull_mode": "none",
+			"links": [],
+			"texture_params": [],
+			"vertex_shader": "../include/pass.vert.glsl",
+			"fragment_shader": "ssr_glass.frag.glsl"
 		}
 	]
 }

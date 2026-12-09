@@ -41,6 +41,11 @@ uniform int envmapNumMipmaps;
 uniform sampler2D ssrFallback; // SSR color, confidence in alpha
 uniform sampler2D ssrPrev; // Lit image of the previous frame
 uniform int ddgiScreenHits;
+#ifdef _SSRefraction
+// Closest refractive backface depth, 1 - z (0: none): the glass is not in
+// the lit image, a hit on it must not take the color of what is behind it
+uniform sampler2D gbufferD2;
+#endif
 #endif
 
 // Stratified, not random: the 16 pixels of a 4x4 block take 16 points of the
@@ -172,7 +177,18 @@ void main() {
 					vec3 S = sp.xyz / sp.w;
 					// The same surface: within the depth error
 					float tolerance = 0.05 + 0.02 * distance(eye, hit);
-					if (distance(S, hit) < tolerance) {
+					bool onScreen = distance(S, hit) < tolerance;
+					#ifdef _SSRefraction
+					// A hit on the glass (or anything in front of its back) is
+					// within the tolerance of what is right behind it, like the
+					// foot of a glass standing on the bar: not on screen
+					float gd = textureLod(gbufferD2, suv, 0.0).r;
+					if (gd > 0.0) {
+						vec4 gp = InvVP * vec4(suv * 2.0 - 1.0, (1.0 - gd) * 2.0 - 1.0, 1.0);
+						if (distance(eye, hit) < distance(eye, gp.xyz / gp.w) + 0.005) onScreen = false;
+					}
+					#endif
+					if (onScreen) {
 						// The lit image already holds the reflections of the
 						// previous frame: reflected again through F, close to 1
 						// on metals and at grazing angles, they feed back and

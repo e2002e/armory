@@ -92,6 +92,9 @@ class DDGI {
 	static var refOut: TextureUnit;
 	static var refSSR: TextureUnit;
 	static var refSSRFallback: TextureUnit;
+	#if rp_ssrefr
+	static var refGlassD: TextureUnit;
+	#end
 	static var refGrid: ConstantLocation;
 	static var refInvVP: ConstantLocation;
 	static var refEye: ConstantLocation;
@@ -276,6 +279,9 @@ class DDGI {
 			refOut = shReflect.getTextureUnit("voxels_specular");
 			refSSR = shReflect.getTextureUnit("ssrPrev");
 			refSSRFallback = shReflect.getTextureUnit("ssrFallback");
+			#if (rp_ssr_voxel_fallback && rp_ssrefr)
+			refGlassD = shReflect.getTextureUnit("gbufferD2");
+			#end
 			refScreenHits = shReflect.getConstantLocation("ddgiScreenHits");
 			refVP = shReflect.getConstantLocation("VP");
 			refGrid = shReflect.getConstantLocation("ddgiGrid");
@@ -612,6 +618,9 @@ class DDGI {
 		Compute.setSampledTexture(refSSR, rts.get("ssr_prev").image);
 		Compute.setSampledTexture(refSSRFallback, rts.get("ssr_fallback").image);
 		Compute.setInt(refScreenHits, armory.data.Config.raw.rp_ssr != false ? 1 : 0);
+		#if rp_ssrefr
+		Compute.setSampledTexture(refGlassD, rts.get("gbufferD2").image);
+		#end
 		#end
 		Compute.setTexture(refOut, rts.get("ddgi_refl_raw").image, kha.compute.Access.Write);
 

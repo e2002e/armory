@@ -58,6 +58,34 @@ in vec3 viewRay;
 in vec2 texCoord;
 out vec4 fragColor;
 
+#ifdef _SSRVoxelFallback
+#ifdef _SSRefraction
+// Closest backface depth of the refractive meshes, stored as 1 - z (0: none).
+// The glass is neither in gbufferD nor in tex: a ray that passes behind one
+// of its backfaces went through it, what tex shows there is what is behind
+// the glass. A miss, the hardware rays / voxel cones take over
+#define _SSRGlass
+uniform sampler2D gbufferD2;
+uniform sampler2D ssrGlass; // gbufferD2 per 16x16 tile, closest (ssr_glass)
+
+// > 0.0 once behind the glass: per pixel
+float getDeltaGlass(const vec3 hit, const vec2 coord) {
+	float d = textureLod(gbufferD2, coord, 0.0).r;
+	if (d <= 0.0) return -1.0;
+	return getPosView(viewRay, 1.0 - d, cameraProj).z - hit.z;
+}
+
+// > 0.0 once behind the closest glass of the tile: a step covers about a
+// tile, a thin stem between two steps is still found
+float getDeltaGlassTile(const vec3 hit, const vec2 coord) {
+	ivec2 size = textureSize(ssrGlass, 0);
+	float d = texelFetch(ssrGlass, clamp(ivec2(coord * vec2(size)), ivec2(0), size - 1), 0).r;
+	if (d <= 0.0) return -1.0;
+	return getPosView(viewRay, 1.0 - d, cameraProj).z - hit.z;
+}
+#endif
+#endif
+
 vec3 hitCoord;
 #ifdef _SSRVoxelFallback
 // Fraction of a step the ray starts at, varied per pixel and per frame
@@ -113,6 +141,11 @@ vec4 rayCast(const vec3 dir) {
 	hitCoord += rayStep * rayStartOffset;
 	bool behind = false;
 	#endif
+	#ifdef _SSRGlass
+	// Already behind glass at the start (a surface seen through it): only a
+	// crossing counts
+	bool behindGlass = getDeltaGlassTile(hitCoord, getProjectedCoord(hitCoord)) > 0.0;
+	#endif
 
 	for (int i = 0; i < maxSteps; i++) {
 		hitCoord += rayStep;
@@ -120,6 +153,14 @@ vec4 rayCast(const vec3 dir) {
 		vec2 coord = getProjectedCoord(hitCoord);
 		// The ray left the screen, there is nothing left to sample
 		if (coord.x < 0.0 || coord.x > 1.0 || coord.y < 0.0 || coord.y > 1.0) return vec4(0.0);
+
+		#ifdef _SSRGlass
+		// At the end of the step and halfway through it
+		vec3 halfway = hitCoord - rayStep * 0.5;
+		bool glass = getDeltaGlassTile(hitCoord, coord) > 0.0 || getDeltaGlassTile(halfway, getProjectedCoord(halfway)) > 0.0;
+		if (glass && !behindGlass) return vec4(0.0);
+		behindGlass = glass;
+		#endif
 
 		float ddepth = getDeltaDepth(hitCoord, coord);
 		#ifdef _SSRVoxelFallback
@@ -133,6 +174,14 @@ vec4 rayCast(const vec3 dir) {
 		if (ddepth > 0.0 && !behind) {
 			vec3 crossing = hitCoord;
 			vec4 hit = binarySearch(rayStep, thickness);
+			#ifdef _SSRGlass
+			// A hit on the glass itself, not on something behind it: its
+			// grazing fragments (opacity 1) are in the depth buffer and the
+			// lit image with the deferred shading of a refractive material
+			// (black for a glossy glass), the reflection of a stem showed as
+			// a black line. A miss, the hardware rays shade the glass
+			if (hit.w > 0.0 && textureLod(gbufferD2, hit.xy, 0.0).r > 0.0 && getDeltaGlass(hitCoord, hit.xy) < 0.005 + 0.002 * abs(hitCoord.z)) return vec4(0.0);
+			#endif
 			if (hit.w > 0.0) return hit;
 			#ifdef _DDGIRT
 			// Passed behind an object: what is there is unknown to the depth
