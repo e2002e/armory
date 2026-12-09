@@ -10,9 +10,10 @@
 // rough surfaces fade to the probes' irradiance around the reflection
 // direction, a blurred reflection without the noise. Hits are shaded like the
 // probe rays (std/ddgi_rt.glsl), unless the hit is visible on screen: then the
-// lit image of the previous frame ("ssr_prev") gives its full shading. SSR is
-// not used: it takes points behind the visible surfaces for hits (the back of
-// an object reflected the front's color).
+// lit image of the previous frame ("ssr_prev") gives its full shading.
+// Screen space first: where the screen space reflections (ssr_fallback) are
+// confident no ray is traced, the result is blended by their confidence
+// elsewhere, as in voxel_resolve_specular.
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -37,6 +38,7 @@ uniform sampler2D senvmapRadiance;
 uniform int envmapNumMipmaps;
 #endif
 #ifdef _SSRVoxelFallback
+uniform sampler2D ssrFallback; // SSR color, confidence in alpha
 uniform sampler2D ssrPrev; // Lit image of the previous frame
 uniform int ddgiScreenHits;
 #endif
@@ -84,6 +86,32 @@ void main() {
 	n.xy = n.z >= 0.0 ? g0.xy : octahedronWrap(g0.xy);
 	n = normalize(n);
 	float roughness = g0.z;
+
+	#ifdef _SSRVoxelFallback
+	// Screen space reflections, gathered over 5x5 pixels for a gradual
+	// transition to the rays; the pixel's own result when it has one
+	float conf = 0.0;
+	vec3 ssrCol = vec3(0.0);
+	if (ddgiScreenHits != 0) {
+		vec2 texel = 1.0 / vec2(textureSize(ssrFallback, 0));
+		vec3 ssrSum = vec3(0.0);
+		float confSum = 0.0;
+		for (int j = -2; j <= 2; j++) {
+			for (int i = -2; i <= 2; i++) {
+				vec4 s = textureLod(ssrFallback, uv + vec2(i, j) * texel, 0.0);
+				ssrSum += s.rgb * s.a;
+				confSum += s.a;
+			}
+		}
+		conf = confSum / 25.0;
+		vec4 own = textureLod(ssrFallback, uv, 0.0);
+		ssrCol = own.a > 0.5 ? own.rgb : ssrSum / max(confSum, 1e-4);
+		if (conf >= 0.99) {
+			imageStore(voxels_specular, ivec2(pixel), vec4(ssrCol, 1.0));
+			return;
+		}
+	}
+	#endif
 
 	vec3 v = normalize(eye - P);
 	vec3 mirror = reflect(-v, n);
@@ -157,6 +185,10 @@ void main() {
 		if (lumTraced > lumMax) traced *= lumMax / lumTraced;
 		color = mix(traced, blurred, blur);
 	}
+
+	#ifdef _SSRVoxelFallback
+	color = mix(color, ssrCol, conf);
+	#endif
 
 	imageStore(voxels_specular, ivec2(pixel), vec4(color, 1.0));
 }

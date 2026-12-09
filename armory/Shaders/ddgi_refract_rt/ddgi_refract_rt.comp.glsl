@@ -1,0 +1,232 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// Refraction for DDGI with hardware rays, in place of the voxel cone of
+// ssrefr_resolve (Trace Refraction): composites one layer of refractive
+// surfaces over "tex".
+//
+// Screen space first: the hits of ssrefr_pass are gathered over 5x5 pixels as
+// in ssrefr_resolve, rays are traced only where they are not confident. One
+// ray per pixel, refracted into the medium at the surface (around a GGX
+// sampled normal on rough surfaces, the noise changes every frame and TAA
+// averages it), traced to where it leaves the medium through a backface,
+// refracted out (total internal reflection bounces inside) and traced to what
+// it sees. Absorption follows Beer-Lambert over the distance inside, as in
+// ssrefr_pass. A surface without a backface behind it (a single sided pane)
+// is thin: the view ray passes straight through it.
+//
+// What the ray sees is taken from the background on screen (the scene
+// without this layer, "refr") when it is visible there, it is shaded like the
+// probe rays otherwise (std/ddgi_rt.glsl).
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "compiled.inc"
+#define _DDGISample
+#include "std/ddgi.glsl"
+#include "std/ddgi_rt.glsl"
+#include "std/gbuffer.glsl"
+#include "std/math.glsl"
+#include "std/brdf.glsl"
+
+uniform sampler2D gbufferD;   // Depth with the refractive layer
+uniform sampler2D gbuffer0;
+uniform sampler2D tex1;       // Shaded refractive surfaces
+uniform sampler2D gbuffer_refraction; // ior\opacity
+uniform sampler2D gbufferD1;  // Background depth, refractive layer excluded
+uniform sampler2D background; // Background color
+uniform sampler2D refrSS;     // ssrefr_pass: screen space hit uv, confidence, attenuation
+uniform layout(rgba16f) image2D tex;
+uniform mat4 InvVP;
+uniform mat4 VP;
+uniform vec3 eye;
+uniform vec2 postprocess_resolution;
+uniform int ddgiFrame;
+#ifdef _Brdf
+uniform sampler2D senvmapBrdf;
+#endif
+#ifdef _Rad
+uniform sampler2D senvmapRadiance;
+uniform int envmapNumMipmaps;
+#endif
+
+const int MAX_INSIDE_BOUNCES = 4;
+
+uvec3 pcg3d(uvec3 v) {
+	v = v * 1664525u + 1013904223u;
+	v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+	v ^= v >> 16u;
+	v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+	return v;
+}
+
+vec2 noise2(const vec2 pixel) {
+	uvec3 h = pcg3d(uvec3(uvec2(pixel), uint(ddgiFrame) + 7919u));
+	return vec2(h.xy) * (1.0 / 4294967296.0);
+}
+
+// GGX sampled microfacet normal around n (alpha = roughness^2)
+vec3 sampleGGX(const vec3 n, const float roughness, const vec2 u) {
+	float a = roughness * roughness;
+	float phi = 6.2831853 * u.x;
+	float cosTheta = sqrt((1.0 - u.y) / (1.0 + (a * a - 1.0) * u.y));
+	float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+	vec3 up = abs(n.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+	vec3 tx = normalize(cross(up, n));
+	vec3 ty = cross(n, tx);
+	return normalize(tx * (sinTheta * cos(phi)) + ty * (sinTheta * sin(phi)) + n * cosTheta);
+}
+
+vec3 environment(const vec3 dir, const float roughness) {
+	#ifdef _Rad
+	vec3 c = textureLod(senvmapRadiance, envMapEquirect(dir), getMipFromRoughness(roughness, float(envmapNumMipmaps))).rgb;
+	#ifdef _EnvLDR
+	c = pow(c, vec3(2.2));
+	#endif
+	return c * envmapStrength;
+	#else
+	return ddgiEnvironment(dir);
+	#endif
+}
+
+// What a ray leaving the medium sees
+vec3 traceOut(const vec3 origin, const vec3 dir, const float roughness) {
+	float t;
+	vec3 n;
+	int material;
+	if (!ddgiIntersect(origin, dir, 0.0, 1000.0, t, n, material)) return environment(dir, roughness);
+	vec3 hit = origin + dir * t;
+
+	// Visible in the background on screen: its lit color
+	vec4 clip = VP * vec4(hit, 1.0);
+	if (clip.w > 0.0) {
+		vec2 suv = clip.xy / clip.w * 0.5 + 0.5; // Sampled at the clip space position, as uv in main
+		if (all(greaterThan(suv, vec2(0.0))) && all(lessThan(suv, vec2(1.0)))) {
+			float sd = textureLod(gbufferD1, suv, 0.0).r * 2.0 - 1.0;
+			vec4 sp = InvVP * vec4(suv * 2.0 - 1.0, sd, 1.0);
+			float tolerance = 0.02 + 0.01 * distance(eye, hit);
+			if (distance(sp.xyz / sp.w, hit) < tolerance) return textureLod(background, suv, 0.0).rgb;
+		}
+	}
+	return ddgiShade(hit, n, dir, material);
+}
+
+void main() {
+	const vec2 pixel = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(pixel, postprocess_resolution))) return;
+	vec2 uv = (pixel + 0.5) / postprocess_resolution;
+	#ifdef _InvY
+	uv.y = 1.0 - uv.y;
+	#endif
+
+	vec4 gr = textureLod(gbuffer_refraction, uv, 0.0);
+	float ior = gr.x;
+	float opac = gr.y;
+	float depth = textureLod(gbufferD, uv, 0.0).r;
+	// Not part of this refractive layer: keep the background
+	if (depth >= 1.0 || opac >= 1.0) return;
+
+	vec4 wp = InvVP * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+	vec3 P = wp.xyz / wp.w;
+	vec3 viewDir = normalize(P - eye);
+
+	vec4 g0 = textureLod(gbuffer0, uv, 0.0);
+	vec3 n;
+	n.z = 1.0 - abs(g0.x) - abs(g0.y);
+	n.xy = n.z >= 0.0 ? g0.xy : octahedronWrap(g0.xy);
+	n = normalize(n);
+	float roughness = g0.z;
+	float metallic;
+	uint matid;
+	unpackFloatInt16(g0.w, metallic, matid);
+	// Seen from behind (a double sided surface): refract as if entering
+	if (dot(n, viewDir) > 0.0) n = -n;
+
+	// Screen space hits, weighted by their confidence
+	vec2 ssTexel = 1.0 / vec2(textureSize(refrSS, 0));
+	vec3 ssSum = vec3(0.0);
+	float confSum = 0.0;
+	for (int j = -2; j <= 2; j++) {
+		for (int i = -2; i <= 2; i++) {
+			vec4 s = textureLod(refrSS, uv + vec2(i, j) * ssTexel, 0.0);
+			if (s.z <= 0.0) continue;
+			ssSum += textureLod(background, s.xy, 0.0).rgb * s.w * s.z;
+			confSum += s.z;
+		}
+	}
+	float conf = confSum / 25.0;
+	// The pixel's own hit when it has one: the average of the neighborhood
+	// only fills the pixels without, it would blur the refraction
+	vec4 own = textureLod(refrSS, uv, 0.0);
+	vec3 refractionCol = own.z > 0.0 ? textureLod(background, own.xy, 0.0).rgb * own.w : ssSum / max(confSum, 1e-4);
+
+	if (conf < 0.99) {
+		vec3 h = roughness > 0.0 ? sampleGGX(n, roughness, noise2(pixel)) : n;
+		if (dot(h, viewDir) >= 0.0) h = n;
+		vec3 dir = refract(viewDir, h, 1.0 / max(ior, 1e-3));
+		if (dot(dir, dir) == 0.0) dir = viewDir;
+
+		// Inside the medium until a backface lets the ray out
+		vec3 origin = P - n * 0.002;
+		float travelled = 0.0;
+		vec3 radiance;
+		bool done = false;
+		for (int i = 0; i < MAX_INSIDE_BOUNCES; i++) {
+			float t;
+			vec3 hn;
+			int material;
+			if (!ddgiIntersect(origin, dir, 0.0, 1000.0, t, hn, material)) {
+				// Open mesh: nothing closes the medium
+				radiance = environment(dir, roughness);
+				done = true;
+				break;
+			}
+			if (dot(hn, dir) <= 0.0) {
+				if (i == 0) {
+					// No backface behind the surface: thin, like a single
+					// sided pane, the view ray goes straight through
+					radiance = traceOut(P + viewDir * 0.002, viewDir, roughness);
+				}
+				else {
+					// An object inside the medium
+					travelled += t;
+					radiance = ddgiShade(origin + dir * t, hn, dir, material);
+				}
+				done = true;
+				break;
+			}
+			travelled += t;
+			vec3 exitP = origin + dir * t;
+			vec3 outDir = refract(dir, -hn, max(ior, 1e-3));
+			if (dot(outDir, outDir) == 0.0) {
+				// Total internal reflection
+				dir = reflect(dir, -hn);
+				origin = exitP - hn * 0.002;
+				continue;
+			}
+			radiance = traceOut(exitP + hn * 0.002, outDir, roughness);
+			done = true;
+			break;
+		}
+		if (!done) radiance = environment(dir, roughness);
+
+		// Beer-Lambert absorption, as in ssrefr_pass: the opacity gives the
+		// transmission through one unit of the medium
+		float transmission = clamp(1.0 - opac, 0.001, 1.0);
+		float absorption = -log(transmission) * ss_refractionAbsorption;
+		refractionCol = mix(radiance * exp(-absorption * travelled), refractionCol, conf);
+	}
+
+	// Composite as ssrefr_resolve
+	vec3 f0 = surfaceF0(refractionCol, metallic);
+	float dotNV = max(dot(n, -viewDir), 0.0);
+	#ifdef _Brdf
+	vec2 envBRDF = texelFetch(senvmapBrdf, ivec2(clamp(vec2(dotNV, 1.0 - roughness) * 256.0, 0.0, 255.0)), 0).xy;
+	vec3 F = f0 * envBRDF.x + envBRDF.y;
+	#else
+	vec3 F = f0;
+	#endif
+	vec3 intensity = clamp((1.0 - opac) * (1.0 - F), 0.0, 1.0);
+	vec3 color = textureLod(tex1, uv, 0.0).rgb;
+	imageStore(tex, ivec2(pixel), vec4(mix(refractionCol * intensity, color, opac), 1.0));
+}

@@ -483,6 +483,19 @@ class RenderPathDeferred {
 			#if arm_voxelgi_refract
 			path.loadShader("shader_datas/ssrefr_pass/ssrefr_resolve");
 
+			#if rp_ddgi_rt
+			// Depth of the refractive layer for the hardware ray refraction
+			// (DDGI.refract), copied as the depth buffer is bound
+			var t = new RenderTargetRaw();
+			t.name = "refr_d";
+			t.width = 0;
+			t.height = 0;
+			t.displayp = Inc.getDisplayp();
+			t.format = "R32";
+			t.scale = Inc.getSuperSampling();
+			path.createRenderTarget(t);
+			#end
+
 			// Screen space refraction hits (uv, confidence, attenuation), gathered
 			// by ssrefr_resolve which falls back to the voxels
 			var t = new RenderTargetRaw();
@@ -779,11 +792,11 @@ class RenderPathDeferred {
 
 		// Voxels
 		#if (rp_voxels != 'Off')
-		#if (rp_ddgi_rt && !arm_voxelgi_refract)
+		#if rp_ddgi_rt
 		if (armory.data.Config.raw.rp_gi != false && DDGI.hardwareRays())
 		{
-			// Hardware rays: the probes and reflections trace the triangles, no
-			// voxels (unless the refraction traces them, see the #if)
+			// Hardware rays: the probes, reflections and refraction trace the
+			// triangles, no voxels
 			if (iron.RenderPath.pre_clear == true) {
 				DDGI.reset = true;
 				iron.RenderPath.pre_clear = false;
@@ -873,12 +886,7 @@ class RenderPathDeferred {
 		{
 			// Screen space reflections of the previous frame, the voxel
 			// specular resolve only traces cones where they found nothing
-			var ssrNeeded = armory.data.Config.raw.rp_ssr != false;
-			#if rp_ddgi_rt
-			// Hardware ray reflections reuse "ssr_prev" directly (DDGI.reflect)
-			if (DDGI.hardwareRays()) ssrNeeded = false;
-			#end
-			if (ssrNeeded) {
+			if (armory.data.Config.raw.rp_ssr != false) {
 				path.setTarget("ssr_raw");
 				path.bindTarget("ssr_prev", "tex");
 				path.bindTarget("_main", "gbufferD");
@@ -1183,6 +1191,36 @@ class RenderPathDeferred {
 					path.bindTarget("gbufferD3", "gbufferD3");
 					#end
 					path.drawMeshes(context);
+
+					#if (rp_ddgi_rt && arm_voxelgi_refract)
+					if (armory.data.Config.raw.rp_gi != false && DDGI.hardwareRays()) {
+						// Screen space hits first, hardware rays where they are not
+						// confident, composited over tex
+						path.setTarget("refr_ss");
+						path.bindTarget("refr", "tex");
+						path.bindTarget("gbufferD1", "gbufferD1");
+						path.bindTarget("gbufferD2", "gbufferD2");
+						path.bindTarget("gbuffer0", "gbuffer0");
+						path.bindTarget("gbuffer1", "tex1");
+						path.bindTarget("_main", "gbufferD");
+						path.bindTarget("gbuffer_refraction", "gbuffer_refraction");
+						path.drawShader("shader_datas/ssrefr_pass/ssrefr_pass");
+
+						#if (!kha_opengl)
+						path.setDepthFrom("gbuffer0", "gbuffer1"); // Unbind depth so we can read it
+						path.depthToRenderTarget.set("main", path.renderTargets.get("tex"));
+						#end
+						path.setTarget("refr_d");
+						path.bindTarget("_main", "tex");
+						path.drawShader("shader_datas/copy_pass/copy_pass");
+						#if (!kha_opengl)
+						path.setDepthFrom("gbuffer0", "tex"); // Re-bind depth
+						path.depthToRenderTarget.set("main", path.renderTargets.get("gbuffer0"));
+						#end
+						DDGI.refract();
+						return;
+					}
+					#end
 
 					#if arm_voxelgi_refract
 					// Screen space hits first, then ssrefr_resolve gathers them, falls

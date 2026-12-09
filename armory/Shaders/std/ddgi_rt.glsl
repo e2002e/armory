@@ -1,6 +1,7 @@
 /*
 Hardware ray queries against the DDGI scene (DDGIScene.hx), shared by the probe
-trace (ddgi_trace_rt) and the reflections (ddgi_reflect_rt).
+trace (ddgi_trace_rt), the reflections (ddgi_reflect_rt) and the refraction
+(ddgi_refract_rt).
 
 The including shader must start with
 	#version 460
@@ -99,24 +100,22 @@ vec3 ddgiDirectLight(const vec3 P, const vec3 n) {
 	return sum * (1.0 / PI);
 }
 
-// Traces a ray and shades what it hits. Returns the hit distance, -1 on a miss
-// (color = environment) and -(2 + distance) when the back of a surface was hit
-// (color = 0). With twoSided, backfaces are shaded instead, like the rasterizer
-// draws them: with the mesh normal as is, not flipped (a single sided wall lit
-// from its front looks lit from behind too). Reflections need it to match the
-// screen space reflections they continue. The probe rays need the backfaces to
-// find probes inside geometry.
-float ddgiTraceRay(const vec3 origin, const vec3 dir, const float tMin, const float tMax, const bool twoSided, out vec3 color) {
+// Closest hit of a ray: distance, world normal of the mesh (interpolated
+// vertex normals, not flipped towards the ray) and material texel. False on a
+// miss.
+bool ddgiIntersect(const vec3 origin, const vec3 dir, const float tMin, const float tMax, out float t, out vec3 n, out int material) {
 	rayQueryEXT q;
 	rayQueryInitializeEXT(q, ddgiScene, gl_RayFlagsOpaqueEXT, 0xFF, origin, tMin, dir, tMax);
 	while (rayQueryProceedEXT(q)) {}
 
 	if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-		color = ddgiEnvironment(dir);
-		return -1.0;
+		t = -1.0;
+		n = vec3(0.0);
+		material = 0;
+		return false;
 	}
 
-	float t = rayQueryGetIntersectionTEXT(q, true);
+	t = rayQueryGetIntersectionTEXT(q, true);
 	mat3 w2o = mat3(rayQueryGetIntersectionWorldToObjectEXT(q, true));
 
 	int instance = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
@@ -129,27 +128,44 @@ float ddgiTraceRay(const vec3 origin, const vec3 dir, const float tMin, const fl
 	vec3 v2 = ddgiFetch1D(ddgiTriangles, tri * 3 + 2).xyz;
 	vec3 nObject = v0.xyz * (1.0 - bary.x - bary.y) + v1 * bary.x + v2 * bary.y;
 	// Normals transform with the inverse transpose of the object to world matrix
-	vec3 n = normalize(nObject * w2o);
-	// Backface from the mesh normals, not the winding: the triangle winding
-	// is not reliable (mirrored objects keep their object space winding in
-	// the ray query, imported meshes may be inconsistent)
-	if (dot(n, dir) > 0.0) {
-		if (!twoSided) {
-			color = vec3(0.0);
-			return -(2.0 + t);
-		}
-	}
+	n = normalize(nObject * w2o);
+	material = int(inst.y + 0.5) + int(v0.w + 0.5) * 2;
+	return true;
+}
 
-	int material = int(inst.y + 0.5) + int(v0.w + 0.5) * 2;
+// Diffuse shading of a hit at P with normal n: albedo * (direct + probes) + emission
+vec3 ddgiShade(const vec3 P, const vec3 n, const vec3 dir, const int material) {
 	vec3 albedo = ddgiFetch1D(ddgiInstances, material).rgb;
 	vec3 emission = ddgiFetch1D(ddgiInstances, material + 1).rgb;
-
-	vec3 P = origin + dir * t;
 	float gridWeight;
 	vec4 irr = ddgiSampleIrradiance(P, n, -dir, ddgiIrradiance, ddgiDepth, ddgiOffsets, gridWeight);
 	vec3 indirect = irr.rgb * gridWeight + ddgiEnvironment(n) * (1.0 - gridWeight);
+	return max(albedo * (ddgiDirectLight(P, n) + indirect) + emission, vec3(0.0));
+}
 
-	color = max(albedo * (ddgiDirectLight(P, n) + indirect) + emission, vec3(0.0));
+// Traces a ray and shades what it hits. Returns the hit distance, -1 on a miss
+// (color = environment) and -(2 + distance) when the back of a surface was hit
+// (color = 0). With twoSided, backfaces are shaded instead, like the rasterizer
+// draws them: with the mesh normal as is, not flipped (a single sided wall lit
+// from its front looks lit from behind too). Reflections need it to match the
+// screen space reflections they continue. The probe rays need the backfaces to
+// find probes inside geometry.
+float ddgiTraceRay(const vec3 origin, const vec3 dir, const float tMin, const float tMax, const bool twoSided, out vec3 color) {
+	float t;
+	vec3 n;
+	int material;
+	if (!ddgiIntersect(origin, dir, tMin, tMax, t, n, material)) {
+		color = ddgiEnvironment(dir);
+		return -1.0;
+	}
+	// Backface from the mesh normals, not the winding: the triangle winding
+	// is not reliable (mirrored objects keep their object space winding in
+	// the ray query, imported meshes may be inconsistent)
+	if (dot(n, dir) > 0.0 && !twoSided) {
+		color = vec3(0.0);
+		return -(2.0 + t);
+	}
+	color = ddgiShade(origin + dir * t, n, dir, material);
 	return t;
 }
 

@@ -140,6 +140,9 @@ def add_world_defs():
                     wrd.world_defs += '_DDGIRT'
                     assets.add_shader_external(arm.utils.get_sdk_path() + '/armory/Shaders/ddgi_trace_rt/ddgi_trace_rt.comp.glsl')
                     assets.add_shader_external(arm.utils.get_sdk_path() + '/armory/Shaders/ddgi_reflect_rt/ddgi_reflect_rt.comp.glsl')
+                    assets.add_shader_external(arm.utils.get_sdk_path() + '/armory/Shaders/ddgi_reflect_temporal/ddgi_reflect_temporal.comp.glsl')
+                    if rpdat.arm_voxelgi_refract:
+                        assets.add_shader_external(arm.utils.get_sdk_path() + '/armory/Shaders/ddgi_refract_rt/ddgi_refract_rt.comp.glsl')
                 if rpdat.arm_ddgi_debug:
                     assets.add_khafile_def('rp_ddgi_debug')
                     assets.add_shader_pass('ddgi_debug')

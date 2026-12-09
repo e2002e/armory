@@ -1871,7 +1871,7 @@ class ARM_PT_RenderPathGIDDGIPanel(bpy.types.Panel):
         col.prop(rpdat, 'arm_voxelgi_diff', text="Intensity")
         col.prop(rpdat, 'arm_ddgi_rays_source')
         if rpdat.arm_ddgi_rays_source == 'Hardware':
-            col.label(text="Voxel Scene settings unused" + (" (except by Trace Refraction)" if rpdat.arm_voxelgi_refract else ""), icon='INFO')
+            col.label(text="Voxel Scene settings unused", icon='INFO')
         col.separator()
         col.prop(rpdat, 'arm_ddgi_cascades')
         col.prop(rpdat, 'arm_ddgi_probe_count')

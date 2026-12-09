@@ -91,6 +91,7 @@ class DDGI {
 	static var refGbuffer0: TextureUnit;
 	static var refOut: TextureUnit;
 	static var refSSR: TextureUnit;
+	static var refSSRFallback: TextureUnit;
 	static var refGrid: ConstantLocation;
 	static var refInvVP: ConstantLocation;
 	static var refEye: ConstantLocation;
@@ -106,6 +107,19 @@ class DDGI {
 	#if arm_radiance
 	static var refRadiance: TextureUnit;
 	static var refNumMips: ConstantLocation;
+	#end
+
+	static var shReflTemporal: Shader = null;
+	static var rtUnits: Map<String, TextureUnit> = new Map();
+	static var rtConsts: Map<String, ConstantLocation> = new Map();
+	static var prevVP = iron.math.Mat4.identity();
+	static var reflHistory = 0;
+	static var reflHistoryValid = false;
+
+	#if arm_voxelgi_refract
+	static var shRefract: Shader = null;
+	static var rfrUnits: Map<String, TextureUnit> = new Map();
+	static var rfrConsts: Map<String, ConstantLocation> = new Map();
 	#end
 	#end
 
@@ -171,6 +185,21 @@ class DDGI {
 		// One row per probe of a cascade, the cascades side by side
 		createImage("ddgi_rays", Main.ddgiRaysPerProbe * Main.ddgiCascadeCount, probeCount());
 		createImage("ddgi_offsets", tilesX, tilesY);
+
+		#if rp_ddgi_rt
+		// Hardware ray reflections: raw result and the ping-pong history of
+		// their temporal accumulation, at render resolution like voxels_specular
+		for (name in ["ddgi_refl_raw", "ddgi_refl_hist0", "ddgi_refl_hist1"]) {
+			var t = new iron.RenderPath.RenderTargetRaw();
+			t.name = name;
+			t.width = 0;
+			t.height = 0;
+			t.displayp = Inc.getDisplayp();
+			t.format = "RGBA64";
+			t.scale = Inc.getSuperSampling();
+			path.createRenderTarget(t);
+		}
+		#end
 	}
 
 	static function createImage(name: String, width: Int, height: Int) {
@@ -242,6 +271,7 @@ class DDGI {
 			refGbuffer0 = shReflect.getTextureUnit("gbuffer0");
 			refOut = shReflect.getTextureUnit("voxels_specular");
 			refSSR = shReflect.getTextureUnit("ssrPrev");
+			refSSRFallback = shReflect.getTextureUnit("ssrFallback");
 			refScreenHits = shReflect.getConstantLocation("ddgiScreenHits");
 			refVP = shReflect.getConstantLocation("VP");
 			refGrid = shReflect.getConstantLocation("ddgiGrid");
@@ -257,6 +287,23 @@ class DDGI {
 			#if arm_radiance
 			refRadiance = shReflect.getTextureUnit("senvmapRadiance");
 			refNumMips = shReflect.getConstantLocation("envmapNumMipmaps");
+			#end
+
+			shReflTemporal = path.getComputeShader("ddgi_reflect_temporal");
+			for (u in ["raw", "hist", "gbufferD", "gbuffer0", "voxels_specular", "histOut"]) rtUnits.set(u, shReflTemporal.getTextureUnit(u));
+			for (c in ["InvVP", "prevVP", "postprocess_resolution", "ddgiHistoryValid"]) rtConsts.set(c, shReflTemporal.getConstantLocation(c));
+
+			#if arm_voxelgi_refract
+			shRefract = path.getComputeShader("ddgi_refract_rt");
+			for (u in ["ddgiTriangles", "ddgiInstances", "ddgiLights", "ddgiIrradiance", "ddgiDepth", "ddgiOffsets",
+					"gbufferD", "gbuffer0", "tex1", "gbuffer_refraction", "gbufferD1", "background", "refrSS", "tex",
+					"senvmapBrdf", "senvmapRadiance"]) {
+				rfrUnits.set(u, shRefract.getTextureUnit(u));
+			}
+			for (c in ["ddgiGrid", "InvVP", "VP", "eye", "postprocess_resolution", "ddgiFrame", "ddgiLightCount",
+					"envmapStrength", "shirr", "envmapNumMipmaps"]) {
+				rfrConsts.set(c, shRefract.getConstantLocation(c));
+			}
 			#end
 		}
 		#end
@@ -554,9 +601,10 @@ class DDGI {
 		Compute.setSampledTexture(refGbuffer0, rts.get("gbuffer0").image);
 		#if rp_ssr_voxel_fallback
 		Compute.setSampledTexture(refSSR, rts.get("ssr_prev").image);
+		Compute.setSampledTexture(refSSRFallback, rts.get("ssr_fallback").image);
 		Compute.setInt(refScreenHits, armory.data.Config.raw.rp_ssr != false ? 1 : 0);
 		#end
-		Compute.setTexture(refOut, rts.get("voxels_specular").image, kha.compute.Access.Write);
+		Compute.setTexture(refOut, rts.get("ddgi_refl_raw").image, kha.compute.Access.Write);
 
 		Compute.setFloats(refGrid, grid);
 		m.setFrom(camera.V);
@@ -579,6 +627,93 @@ class DDGI {
 			Compute.setTextureParameters(refRadiance, kha.graphics4.TextureAddressing.Repeat, kha.graphics4.TextureAddressing.Clamp,
 				kha.graphics4.TextureFilter.LinearFilter, kha.graphics4.TextureFilter.LinearFilter, kha.graphics4.MipMapFilter.LinearMipFilter);
 			Compute.setInt(refNumMips, world.probe.raw.radiance_mipmaps + 1 - 2);
+		}
+		#end
+
+		Compute.compute(Std.int((target.width + 7) / 8), Std.int((target.height + 7) / 8), 1);
+
+		// Temporal accumulation into voxels_specular
+		var histIn = rts.get(reflHistory == 0 ? "ddgi_refl_hist0" : "ddgi_refl_hist1").image;
+		var histOut = rts.get(reflHistory == 0 ? "ddgi_refl_hist1" : "ddgi_refl_hist0").image;
+		reflHistory = 1 - reflHistory;
+		Compute.setShader(shReflTemporal);
+		Compute.setSampledTexture(rtUnits.get("raw"), rts.get("ddgi_refl_raw").image);
+		Compute.setSampledTexture(rtUnits.get("hist"), histIn);
+		Compute.setTextureParameters(rtUnits.get("hist"), kha.graphics4.TextureAddressing.Clamp, kha.graphics4.TextureAddressing.Clamp,
+			kha.graphics4.TextureFilter.LinearFilter, kha.graphics4.TextureFilter.LinearFilter, kha.graphics4.MipMapFilter.NoMipFilter);
+		Compute.setSampledTexture(rtUnits.get("gbufferD"), rts.get("half").image);
+		Compute.setSampledTexture(rtUnits.get("gbuffer0"), rts.get("gbuffer0").image);
+		Compute.setTexture(rtUnits.get("voxels_specular"), target, kha.compute.Access.Write);
+		Compute.setTexture(rtUnits.get("histOut"), histOut, kha.compute.Access.Write);
+		m.setFrom(camera.V);
+		m.multmat(camera.P);
+		var vp = m.clone();
+		m.getInverse(m);
+		Compute.setMatrix(rtConsts.get("InvVP"), m.self);
+		Compute.setMatrix(rtConsts.get("prevVP"), prevVP.self);
+		Compute.setFloat2(rtConsts.get("postprocess_resolution"), target.width, target.height);
+		Compute.setInt(rtConsts.get("ddgiHistoryValid"), reflHistoryValid && !reset ? 1 : 0);
+		Compute.compute(Std.int((target.width + 7) / 8), Std.int((target.height + 7) / 8), 1);
+		prevVP.setFrom(vp);
+		reflHistoryValid = true;
+	}
+	#end
+
+	#if (rp_ddgi_rt && arm_voxelgi_refract)
+	/**
+		Refraction of the layer of refractive surfaces just drawn, composited
+		over "tex" (ddgi_refract_rt), in place of ssrefr_pass / ssrefr_resolve.
+		Needs "refr_d" (the depth with the layer), "refr" and "gbufferD1" (the
+		background without it).
+	**/
+	public static function refract() {
+		var rts = path.renderTargets;
+		var camera = iron.Scene.active.camera;
+		var world = iron.Scene.active.world;
+
+		Compute.setShader(shRefract);
+		Compute.setSampledTexture(rfrUnits.get("ddgiTriangles"), DDGIScene.triangles);
+		Compute.setSampledTexture(rfrUnits.get("ddgiInstances"), DDGIScene.instances);
+		Compute.setSampledTexture(rfrUnits.get("ddgiLights"), DDGIScene.lights);
+		Compute.setSampledTexture(rfrUnits.get("ddgiIrradiance"), rts.get("ddgi_irradiance").image);
+		Compute.setSampledTexture(rfrUnits.get("ddgiDepth"), rts.get("ddgi_depth").image);
+		setAtlasSampler(rfrUnits.get("ddgiIrradiance"));
+		setAtlasSampler(rfrUnits.get("ddgiDepth"));
+		Compute.setSampledTexture(rfrUnits.get("ddgiOffsets"), rts.get("ddgi_offsets").image);
+		Compute.setSampledTexture(rfrUnits.get("gbufferD"), rts.get("refr_d").image);
+		Compute.setSampledTexture(rfrUnits.get("gbuffer0"), rts.get("gbuffer0").image);
+		Compute.setSampledTexture(rfrUnits.get("tex1"), rts.get("gbuffer1").image);
+		Compute.setSampledTexture(rfrUnits.get("gbuffer_refraction"), rts.get("gbuffer_refraction").image);
+		Compute.setSampledTexture(rfrUnits.get("gbufferD1"), rts.get("gbufferD1").image);
+		Compute.setSampledTexture(rfrUnits.get("background"), rts.get("refr").image);
+		Compute.setSampledTexture(rfrUnits.get("refrSS"), rts.get("refr_ss").image);
+		Compute.setTexture(rfrUnits.get("tex"), rts.get("tex").image, kha.compute.Access.Write);
+		#if arm_brdf
+		Compute.setSampledTexture(rfrUnits.get("senvmapBrdf"), iron.Scene.active.embedded.get("brdf.png"));
+		#end
+
+		Compute.setFloats(rfrConsts.get("ddgiGrid"), grid);
+		m.setFrom(camera.V);
+		m.multmat(camera.P);
+		Compute.setMatrix(rfrConsts.get("VP"), m.self);
+		m.getInverse(m);
+		Compute.setMatrix(rfrConsts.get("InvVP"), m.self);
+		Compute.setFloat3(rfrConsts.get("eye"), camera.transform.worldx(), camera.transform.worldy(), camera.transform.worldz());
+		var target = rts.get("tex").image;
+		Compute.setFloat2(rfrConsts.get("postprocess_resolution"), target.width, target.height);
+		Compute.setInt(rfrConsts.get("ddgiFrame"), frame);
+		Compute.setInt(rfrConsts.get("ddgiLightCount"), DDGIScene.lightCount);
+		Compute.setFloat(rfrConsts.get("envmapStrength"), world == null ? 0.0 : world.probe.raw.strength);
+		#if arm_irradiance
+		Compute.setFloats(rfrConsts.get("shirr"), world == null ? iron.data.WorldData.getEmptyIrradiance() : world.probe.irradiance);
+		#end
+		#if arm_radiance
+		if (world != null) {
+			var unit = rfrUnits.get("senvmapRadiance");
+			Compute.setSampledTexture(unit, world.probe.radiance);
+			Compute.setTextureParameters(unit, kha.graphics4.TextureAddressing.Repeat, kha.graphics4.TextureAddressing.Clamp,
+				kha.graphics4.TextureFilter.LinearFilter, kha.graphics4.TextureFilter.LinearFilter, kha.graphics4.MipMapFilter.LinearMipFilter);
+			Compute.setInt(rfrConsts.get("envmapNumMipmaps"), world.probe.raw.radiance_mipmaps + 1 - 2);
 		}
 		#end
 
