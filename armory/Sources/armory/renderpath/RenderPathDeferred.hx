@@ -463,6 +463,24 @@ class RenderPathDeferred {
 		}
 		#end
 
+		#if rp_ddgi
+		{
+			// Full resolution depth for the DDGI passes (resolve, ray traced
+			// reflections): the farthest of 2x2 in "half" puts the outline of
+			// objects on what is behind them, it showed as stair steps lit
+			// with the background's light
+			path.loadShader("shader_datas/copy_pass/copy_pass");
+			var t = new RenderTargetRaw();
+			t.name = "ddgi_d";
+			t.width = 0;
+			t.height = 0;
+			t.displayp = Inc.getDisplayp();
+			t.format = "R32";
+			t.scale = Inc.getSuperSampling();
+			path.createRenderTarget(t);
+		}
+		#end
+
 		#if (rp_ssrefr || arm_voxelgi_refract)
 		{
 			var t = new RenderTargetRaw();
@@ -736,6 +754,12 @@ class RenderPathDeferred {
 		path.setTarget("half");
 		path.bindTarget("_main", "texdepth");
 		path.drawShader("shader_datas/downsample_depth/downsample_depth");
+		#end
+
+		#if rp_ddgi
+		path.setTarget("ddgi_d");
+		path.bindTarget("_main", "tex");
+		path.drawShader("shader_datas/copy_pass/copy_pass");
 		#end
 
 		#if (rp_shadowmap)
@@ -1194,9 +1218,11 @@ class RenderPathDeferred {
 
 					#if (rp_ddgi_rt && arm_voxelgi_refract)
 					if (armory.data.Config.raw.rp_gi != false && DDGI.hardwareRays()) {
-						// Screen space hits first, hardware rays where they are not
-						// confident, composited over tex
+						// Screen space hits first when screen space refraction is
+						// on, hardware rays where they are not confident (or
+						// everywhere), composited over tex
 						path.setTarget("refr_ss");
+						#if rp_ssrefr_screen
 						path.bindTarget("refr", "tex");
 						path.bindTarget("gbufferD1", "gbufferD1");
 						path.bindTarget("gbufferD2", "gbufferD2");
@@ -1205,6 +1231,9 @@ class RenderPathDeferred {
 						path.bindTarget("_main", "gbufferD");
 						path.bindTarget("gbuffer_refraction", "gbuffer_refraction");
 						path.drawShader("shader_datas/ssrefr_pass/ssrefr_pass");
+						#else
+						path.clearTarget(0x00000000); // No hits: zero confidence
+						#end
 
 						#if (!kha_opengl)
 						path.setDepthFrom("gbuffer0", "gbuffer1"); // Unbind depth so we can read it

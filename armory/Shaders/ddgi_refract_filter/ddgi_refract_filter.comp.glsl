@@ -1,0 +1,125 @@
+#version 450
+
+// Denoising and composite of the hardware ray refraction (ddgi_refract_rt):
+// the traced result is filtered on rough surfaces as ddgi_reflect_temporal
+// filters the reflections (each of the 16 stratified directions of a 4x4
+// block averaged apart over same surface neighbors, then evenly), blended
+// with the screen space result by its confidence, then composited over "tex"
+// as ssrefr_resolve does. Smooth surfaces stay sharp: one direction only.
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "compiled.inc"
+#include "std/gbuffer.glsl"
+#include "std/brdf.glsl"
+
+uniform sampler2D raw;      // Traced refraction, alpha 1 where traced
+uniform sampler2D ss;       // Screen space refraction, confidence in alpha
+uniform sampler2D gbufferD; // Depth with the refractive layer
+uniform sampler2D gbuffer0;
+uniform sampler2D gbuffer_refraction; // ior\opacity
+uniform sampler2D tex1;     // Shaded refractive surfaces
+uniform layout(rgba16f) image2D tex;
+uniform mat4 InvVP;
+uniform vec3 eye;
+uniform vec2 postprocess_resolution;
+#ifdef _Brdf
+uniform sampler2D senvmapBrdf;
+#endif
+
+void main() {
+	const vec2 pixel = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(pixel, postprocess_resolution))) return;
+	vec2 uv = (pixel + 0.5) / postprocess_resolution;
+	#ifdef _InvY
+	uv.y = 1.0 - uv.y;
+	#endif
+
+	float opac = textureLod(gbuffer_refraction, uv, 0.0).y;
+	float depth = textureLod(gbufferD, uv, 0.0).r;
+	// Not part of this refractive layer: keep the background
+	if (depth >= 1.0 || opac >= 1.0) return;
+
+	vec2 texel = 1.0 / postprocess_resolution;
+	vec4 g0 = textureLod(gbuffer0, uv, 0.0);
+	vec3 n = getNor(g0.xy);
+	float roughness = g0.z;
+	float metallic;
+	uint matid;
+	unpackFloatInt16(g0.w, metallic, matid);
+	vec4 cp = InvVP * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+	vec3 P = cp.xyz / cp.w;
+	vec3 viewDir = normalize(P - eye);
+	if (dot(n, viewDir) > 0.0) n = -n;
+
+	vec4 ssc = textureLod(ss, uv, 0.0);
+	vec4 own = textureLod(raw, uv, 0.0);
+	vec3 traced = own.rgb;
+	float spread = smoothstep(0.02, 0.1, roughness);
+	if (spread > 0.0 && ssc.a < 0.99) {
+		// Plane tolerance: 1% of the distance to the camera
+		float planeScale = 100.0 * abs(cp.w);
+		vec4 bins[16];
+		for (int b = 0; b < 16; b++) bins[b] = vec4(0.0);
+		ivec2 ip = ivec2(pixel);
+		for (int pass = 0; pass < 2; pass++) {
+			int r = pass == 0 ? 2 : 3;
+			if (pass == 1) {
+				int found = 0;
+				for (int b = 0; b < 16; b++) if (bins[b].w >= 0.5) found++;
+				if (found == 16) break;
+			}
+			for (int j = -r; j <= r; j++) {
+				for (int i = -r; i <= r; i++) {
+					// The second pass adds the outer ring only
+					if (pass == 1 && abs(i) < 3 && abs(j) < 3) continue;
+					vec2 o = uv + vec2(i, j) * texel;
+					vec4 c = textureLod(raw, o, 0.0);
+					if (c.a <= 0.0) continue;
+					float w = 1.0;
+					if (i != 0 || j != 0) {
+						float d = textureLod(gbufferD, o, 0.0).r;
+						if (d >= 1.0) continue;
+						vec4 op = InvVP * vec4(o * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
+						float planeDist = abs(dot(n, op.xyz / op.w - P));
+						vec3 on = getNor(textureLod(gbuffer0, o, 0.0).xy);
+						if (dot(on, viewDir) > 0.0) on = -on;
+						w = spread * exp(-planeDist * planeScale) * pow(max(dot(n, on), 0.0), 8.0);
+						if (w < 1e-3) continue;
+					}
+					// Stratum of that pixel (image rows run opposite to the
+					// texture rows with _InvY, see uv)
+					#ifdef _InvY
+					ivec2 q = (ip + ivec2(i, -j)) & 3;
+					#else
+					ivec2 q = (ip + ivec2(i, j)) & 3;
+					#endif
+					bins[q.y * 4 + q.x] += vec4(c.rgb * w, w);
+				}
+			}
+		}
+		vec3 sum = vec3(0.0);
+		float wsum = 0.0;
+		for (int b = 0; b < 16; b++) {
+			if (bins[b].w <= 0.0) continue;
+			float conf = min(bins[b].w, 1.0);
+			sum += bins[b].rgb / bins[b].w * conf;
+			wsum += conf;
+		}
+		if (wsum > 0.0) traced = sum / wsum;
+	}
+	vec3 refractionCol = mix(traced, ssc.rgb, ssc.a);
+
+	// Composite as ssrefr_resolve
+	vec3 f0 = surfaceF0(refractionCol, metallic);
+	float dotNV = max(dot(n, -viewDir), 0.0);
+	#ifdef _Brdf
+	vec2 envBRDF = texelFetch(senvmapBrdf, ivec2(clamp(vec2(dotNV, 1.0 - roughness) * 256.0, 0.0, 255.0)), 0).xy;
+	vec3 F = f0 * envBRDF.x + envBRDF.y;
+	#else
+	vec3 F = f0;
+	#endif
+	vec3 intensity = clamp((1.0 - opac) * (1.0 - F), 0.0, 1.0);
+	vec3 color = textureLod(tex1, uv, 0.0).rgb;
+	imageStore(tex, ivec2(pixel), vec4(mix(refractionCol * intensity, color, opac), 1.0));
+}

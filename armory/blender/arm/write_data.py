@@ -855,7 +855,7 @@ const float ssrSearchDist = """ + str(round(rpdat.arm_ssr_search_dist * 100) / 1
 const float ssrFalloffExp = """ + str(round(rpdat.arm_ssr_falloff_exp * 100) / 100) + """;
 const float ssrJitter = """ + str(round(rpdat.arm_ssr_jitter * 100) / 100) + """;
 """)
-        if rpdat.rp_ss_refraction:
+        if arm.utils.refraction_layer(rpdat):
             f.write(
 """const float ss_refractionRayStep = """ + str(round(rpdat.arm_ss_refraction_ray_step * 100) / 100) + """;
 const float ss_refractionSearchDist = """ + str(round(rpdat.arm_ss_refraction_search_dist * 100) / 100) + """;

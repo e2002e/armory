@@ -133,6 +133,7 @@ def add_world_defs():
                 assets.add_khafile_def('rp_ddgi')
                 for sh in ['ddgi_relocate', 'ddgi_trace', 'ddgi_blend', 'ddgi_resolve']:
                     assets.add_shader_external(arm.utils.get_sdk_path() + '/armory/Shaders/' + sh + '/' + sh + '.comp.glsl')
+                assets.add_shader_pass('copy_pass')  # full resolution depth "ddgi_d"
                 if rpdat.arm_ddgi_rays_source == 'Hardware':
                     # Probe rays traced against the triangles with ray queries
                     # (Vulkan); falls back to the voxels when unavailable
@@ -143,6 +144,7 @@ def add_world_defs():
                     assets.add_shader_external(arm.utils.get_sdk_path() + '/armory/Shaders/ddgi_reflect_temporal/ddgi_reflect_temporal.comp.glsl')
                     if rpdat.arm_voxelgi_refract:
                         assets.add_shader_external(arm.utils.get_sdk_path() + '/armory/Shaders/ddgi_refract_rt/ddgi_refract_rt.comp.glsl')
+                        assets.add_shader_external(arm.utils.get_sdk_path() + '/armory/Shaders/ddgi_refract_filter/ddgi_refract_filter.comp.glsl')
                 if rpdat.arm_ddgi_debug:
                     assets.add_khafile_def('rp_ddgi_debug')
                     assets.add_shader_pass('ddgi_debug')
@@ -375,10 +377,15 @@ def build():
                 assets.add_khafile_def('rp_ssr_voxel_fallback')
                 assets.add_shader_pass('copy_pass')
 
-        if rpdat.rp_ss_refraction:
+        if arm.utils.refraction_layer(rpdat):
+            # Also for the DDGI ray traced refraction alone: the refractive
+            # layer, its targets and passes are the same
             wrd.world_defs += '_SSRefraction'
             assets.add_khafile_def('rp_ssrefr')
             assets.add_shader_pass('ssrefr_pass')
+            if rpdat.rp_ss_refraction:
+                # The screen space march runs (before the refraction rays)
+                assets.add_khafile_def('rp_ssrefr_screen')
             if rpdat.rp_ss_refraction_nested:
                 assets.add_khafile_def('rp_ssrefr_nested')
             if rpdat.rp_renderer == "Forward":

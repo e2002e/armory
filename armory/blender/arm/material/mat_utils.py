@@ -47,9 +47,9 @@ def get_rpasses(material):
         ar.append('mesh')
         for con in add_mesh_contexts:
             ar.append(con)
-        if is_transluc(material) and not material.arm_discard and rpdat.rp_translucency_state != 'Off' and not material.arm_blending and not rpdat.rp_ss_refraction:
+        if is_transluc(material) and not material.arm_discard and rpdat.rp_translucency_state != 'Off' and not material.arm_blending and not arm.utils.refraction_layer(rpdat):
             ar.append('translucent')
-        elif is_transluc(material) and not material.arm_discard and not material.arm_blending and rpdat.rp_ss_refraction:
+        elif is_transluc(material) and not material.arm_discard and not material.arm_blending and arm.utils.refraction_layer(rpdat):
             ar.append('refraction')
             ar.append('refraction_backface')
             if rpdat.rp_ss_refraction_nested:

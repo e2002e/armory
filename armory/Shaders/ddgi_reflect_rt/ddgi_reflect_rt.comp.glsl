@@ -43,24 +43,18 @@ uniform sampler2D ssrPrev; // Lit image of the previous frame
 uniform int ddgiScreenHits;
 #endif
 
-// Uncorrelated noise per pixel and frame (PCG 3D hash). Interleaved gradient
-// noise leaves its diagonal structure visible once TAA upscales the image.
-uvec3 pcg3d(uvec3 v) {
-	v = v * 1664525u + 1013904223u;
-	v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
-	v ^= v >> 16u;
-	v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
-	return v;
-}
-
-// Pairs of frames share the random numbers of a pixel, offset by half on the
-// odd frame: the two frames ddgi_reflect_temporal averages sample the lobe in
-// complementary halves (opposite azimuth) instead of at random, and the
-// pattern changes every other frame only
+// Stratified, not random: the 16 pixels of a 4x4 block take 16 points of the
+// R2 low discrepancy sequence (in Bayer order, so neighbors are far apart in
+// the lobe) and the odd frames the next 16. The 5x5 filter of
+// ddgi_reflect_temporal then always averages the whole lobe evenly and the
+// two frames it blends hold 32 different directions: the result barely
+// changes from frame to frame, instead of blotches boiling with random
+// numbers. The pattern is fixed on screen, a still camera gives a still image
 vec2 noise2(const vec2 pixel) {
-	uvec3 h = pcg3d(uvec3(uvec2(pixel), uint(ddgiFrame) >> 1u));
-	vec2 u = vec2(h.xy) * (1.0 / 4294967296.0);
-	return (ddgiFrame & 1) != 0 ? fract(u + vec2(0.5, 0.5)) : u;
+	const int bayer[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
+	ivec2 p = ivec2(pixel) & 3;
+	int index = bayer[p.y * 4 + p.x] + ((ddgiFrame & 1) != 0 ? 16 : 0);
+	return fract(vec2(0.5) + float(index) * vec2(0.7548776662, 0.5698402910));
 }
 
 void main() {
@@ -74,10 +68,10 @@ void main() {
 	float depth = textureLod(gbufferD, uv, 0.0).r * 2.0 - 1.0;
 	if (depth == 0) return;
 
-	// The depth is half resolution, the farthest of 2x2 pixels (downsample_depth),
-	// and unfiltered: reconstruct the position at the center of its depth texel.
-	// It can still be behind the surface by about a texel's footprint divided by
-	// the cosine to the view, see the ray origin below.
+	// Full resolution depth (ddgi_d), unfiltered: reconstruct the position
+	// at the center of its texel. It can still be off the surface by about a
+	// texel's footprint divided by the cosine to the view, see the ray origin
+	// below.
 	vec2 depthSize = vec2(textureSize(gbufferD, 0));
 	vec2 uvD = (floor(uv * depthSize) + 0.5) / depthSize;
 	vec4 worldPos = InvVP * vec4(uvD * 2.0 - 1.0, depth, 1.0);
@@ -176,8 +170,7 @@ void main() {
 					float sd = textureLod(gbufferD, suv, 0.0).r * 2.0 - 1.0;
 					vec4 sp = InvVP * vec4(suv * 2.0 - 1.0, sd, 1.0);
 					vec3 S = sp.xyz / sp.w;
-					// The same surface: within the depth error of the
-					// half resolution, farthest of 2x2 depth
+					// The same surface: within the depth error
 					float tolerance = 0.05 + 0.02 * distance(eye, hit);
 					if (distance(S, hit) < tolerance) {
 						// The lit image already holds the reflections of the

@@ -843,6 +843,17 @@ def voxel_support():
     # macos does not support opengl 4.5, needs metal
     return state.target != 'html5' and get_os() != 'mac'
 
+def ddgi_rt_refraction(rpdat) -> bool:
+    """Refraction traced with DDGI hardware rays: it draws the refractive
+    layer as screen space refraction does, the screen space march itself
+    only runs when that is enabled too (as SSR before the reflection rays)."""
+    return rpdat.rp_voxels == 'DDGI' and rpdat.rp_renderer == 'Deferred' and \
+        rpdat.arm_ddgi_rays_source == 'Hardware' and rpdat.arm_voxelgi_refract
+
+def refraction_layer(rpdat) -> bool:
+    """Refractive materials drawn in their own layer over the background."""
+    return rpdat.rp_ss_refraction or ddgi_rt_refraction(rpdat)
+
 def get_cascade_size(rpdat):
     cascade_size = int(rpdat.rp_shadowmap_cascade)
     # Clamp to 4096 per cascade

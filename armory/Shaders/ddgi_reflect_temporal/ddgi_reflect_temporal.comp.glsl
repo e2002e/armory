@@ -2,7 +2,7 @@
 
 // Denoising of the hardware ray reflections (ddgi_reflect_rt): one ray per
 // pixel is noisy on glossy surfaces and TAA alone does not average it out,
-// the more so with upscaling. The raw result is filtered over 3x3 or 5x5
+// the more so with upscaling. The raw result is filtered over 5x5 (7x7)
 // pixels on glossy surfaces, then averaged with the filtered result of the previous
 // frame only (two images, no recursive history: it lags at most one frame),
 // reprojected with the camera motion and rejected where the surface was not
@@ -23,7 +23,7 @@ vec3 decodeNormal(const vec2 enc) {
 
 uniform sampler2D raw;      // Current reflections
 uniform sampler2D hist;     // Filtered reflections of the previous frame
-uniform sampler2D gbufferD; // Half resolution depth
+uniform sampler2D gbufferD; // Full resolution depth (ddgi_d)
 uniform sampler2D gbuffer0; // Roughness in z
 uniform layout(rgba16f) image2D voxels_specular;
 uniform layout(rgba16f) image2D histOut;
@@ -48,36 +48,73 @@ void main() {
 	if (any(isnan(current)) || any(isinf(current))) current = vec4(0.0);
 	float depth = textureLod(gbufferD, uv, 0.0).r;
 
-	// Spatial filter first on glossy surfaces, mirrors stay sharp: 3x3
-	// neighbors, 5x5 from roughness 0.3 with the taps spread out further on
-	// rougher surfaces (every 4th pixel at 0.8: their reflection is that
-	// blurry anyway), on the same surface (similar depth and normal). Weighted by 1 / (1 + luminance) (Karis): a lone sample far
-	// brighter than its neighbors (a ray reaching the sky or a lit wall among
-	// darker ones) is not spread into a blotch
+	// Spatial filter on glossy surfaces, mirrors stay sharp: neighbors on
+	// the same surface (similar plane and normal), each of the 16 stratified
+	// directions of ddgi_reflect_rt (one per pixel of a 4x4 block) averaged
+	// apart, then the directions found averaged evenly. A plain weighted sum
+	// lets the directions present more often dominate: along the outline of
+	// an object, where only one side of the window is on the surface, their
+	// 4x4 pattern showed as stair steps switching every other frame. 5x5
+	// pixels, 7x7 where that misses some directions. No luminance weighting:
+	// it would favor the darker directions and leave their pattern
 	vec4 g0 = textureLod(gbuffer0, uv, 0.0);
 	float roughness = g0.z;
-	float spread = smoothstep(0.05, 0.3, roughness);
+	float spread = smoothstep(0.02, 0.1, roughness);
 	if (spread > 0.0 && depth > 0.0 && depth < 1.0) {
 		vec3 n = decodeNormal(g0.xy);
-		int radius = roughness >= 0.3 ? 2 : 1;
-		float tapStep = mix(1.0, 4.0, smoothstep(0.3, 0.8, roughness));
+		vec4 cp = InvVP * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+		vec3 P = cp.xyz / cp.w;
+		// Plane tolerance: 1% of the distance to the camera
+		float planeScale = 100.0 * abs(cp.w);
+		vec4 bins[16];
+		for (int b = 0; b < 16; b++) bins[b] = vec4(0.0);
+		ivec2 ip = ivec2(pixel);
+		for (int pass = 0; pass < 2; pass++) {
+			int r = pass == 0 ? 2 : 3;
+			if (pass == 1) {
+				int found = 0;
+				for (int b = 0; b < 16; b++) if (bins[b].w >= 0.5) found++;
+				if (found == 16) break;
+			}
+			for (int j = -r; j <= r; j++) {
+				for (int i = -r; i <= r; i++) {
+					// The second pass adds the outer ring only
+					if (pass == 1 && abs(i) < 3 && abs(j) < 3) continue;
+					vec2 o = uv + vec2(i, j) * texel;
+					vec3 c = textureLod(raw, o, 0.0).rgb;
+					if (any(isnan(c)) || any(isinf(c))) continue;
+					float w = 1.0;
+					if (i != 0 || j != 0) {
+						float d = textureLod(gbufferD, o, 0.0).r;
+						if (d <= 0.0 || d >= 1.0) continue;
+						// Distance to the plane of this surface, not depth: on
+						// a floor seen at a grazing angle the depth changes
+						// fast and neighbors would drop out in blocks
+						vec4 op = InvVP * vec4(o * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
+						float planeDist = abs(dot(n, op.xyz / op.w - P));
+						vec3 on = decodeNormal(textureLod(gbuffer0, o, 0.0).xy);
+						w = spread * exp(-planeDist * planeScale) * pow(max(dot(n, on), 0.0), 8.0);
+						if (w < 1e-3) continue;
+					}
+					// Stratum of that pixel (image rows run opposite to the
+					// texture rows with _InvY, see uv)
+					#ifdef _InvY
+					ivec2 q = (ip + ivec2(i, -j)) & 3;
+					#else
+					ivec2 q = (ip + ivec2(i, j)) & 3;
+					#endif
+					bins[q.y * 4 + q.x] += vec4(c * w, w);
+				}
+			}
+		}
+		// A direction seen only through weak neighbors counts less
 		vec3 sum = vec3(0.0);
 		float wsum = 0.0;
-		for (int j = -radius; j <= radius; j++) {
-			for (int i = -radius; i <= radius; i++) {
-				vec2 o = uv + vec2(i, j) * texel * tapStep;
-				vec3 c = textureLod(raw, o, 0.0).rgb;
-				if (any(isnan(c)) || any(isinf(c))) continue;
-				float w = 1.0;
-				if (i != 0 || j != 0) {
-					float d = textureLod(gbufferD, o, 0.0).r;
-					vec3 on = decodeNormal(textureLod(gbuffer0, o, 0.0).xy);
-					w = spread * exp(-abs(d - depth) * 2000.0) * pow(max(dot(n, on), 0.0), 8.0);
-				}
-				w /= 1.0 + dot(c, vec3(0.2126, 0.7152, 0.0722));
-				sum += c * w;
-				wsum += w;
-			}
+		for (int b = 0; b < 16; b++) {
+			if (bins[b].w <= 0.0) continue;
+			float conf = min(bins[b].w, 1.0);
+			sum += bins[b].rgb / bins[b].w * conf;
+			wsum += conf;
 		}
 		if (wsum > 0.0) current.rgb = sum / wsum;
 	}

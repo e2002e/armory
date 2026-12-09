@@ -2,14 +2,16 @@
 #extension GL_EXT_ray_query : require
 
 // Refraction for DDGI with hardware rays, in place of the voxel cone of
-// ssrefr_resolve (Trace Refraction): composites one layer of refractive
-// surfaces over "tex".
+// ssrefr_resolve (Trace Refraction), for one layer of refractive surfaces.
+// Writes the traced result ("raw") and the screen space one ("ss"),
+// ddgi_refract_filter denoises the first and composites over "tex".
 //
-// Screen space first: the hits of ssrefr_pass are gathered over 5x5 pixels as
-// in ssrefr_resolve, rays are traced only where they are not confident. One
-// ray per pixel, refracted into the medium at the surface (around a GGX
-// sampled normal on rough surfaces, the noise changes every frame and TAA
-// averages it), traced to where it leaves the medium through a backface,
+// Screen space first when screen space refraction is on: the hits of
+// ssrefr_pass are gathered over 5x5 pixels as in ssrefr_resolve, rays are
+// traced only where they are not confident (everywhere without it, refrSS is
+// then cleared). One ray per pixel, refracted into the medium at the surface
+// (around a GGX sampled normal on rough surfaces, stratified), traced to
+// where it leaves the medium through a backface,
 // refracted out (total internal reflection bounces inside) and traced to what
 // it sees. Absorption follows Beer-Lambert over the distance inside, as in
 // ssrefr_pass. A surface without a backface behind it (a single sided pane)
@@ -31,20 +33,17 @@ layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 uniform sampler2D gbufferD;   // Depth with the refractive layer
 uniform sampler2D gbuffer0;
-uniform sampler2D tex1;       // Shaded refractive surfaces
 uniform sampler2D gbuffer_refraction; // ior\opacity
 uniform sampler2D gbufferD1;  // Background depth, refractive layer excluded
 uniform sampler2D background; // Background color
 uniform sampler2D refrSS;     // ssrefr_pass: screen space hit uv, confidence, attenuation
-uniform layout(rgba16f) image2D tex;
+uniform layout(rgba16f) image2D rawOut; // Traced refraction, alpha 1 where traced
+uniform layout(rgba16f) image2D ssOut;  // Screen space refraction, confidence in alpha
 uniform mat4 InvVP;
 uniform mat4 VP;
 uniform vec3 eye;
 uniform vec2 postprocess_resolution;
 uniform int ddgiFrame;
-#ifdef _Brdf
-uniform sampler2D senvmapBrdf;
-#endif
 #ifdef _Rad
 uniform sampler2D senvmapRadiance;
 uniform int envmapNumMipmaps;
@@ -52,17 +51,16 @@ uniform int envmapNumMipmaps;
 
 const int MAX_INSIDE_BOUNCES = 4;
 
-uvec3 pcg3d(uvec3 v) {
-	v = v * 1664525u + 1013904223u;
-	v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
-	v ^= v >> 16u;
-	v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
-	return v;
-}
-
+// Stratified as ddgi_reflect_rt, not random: random directions change every
+// frame, a ray landing on something much brighter or darker than its
+// neighbors flashes. The 16 pixels of a 4x4 block take 16 points of the R2
+// sequence (Bayer order), the odd frames 16 others: the pattern is fixed on
+// screen, ddgi_refract_filter averages each direction of a block evenly
 vec2 noise2(const vec2 pixel) {
-	uvec3 h = pcg3d(uvec3(uvec2(pixel), uint(ddgiFrame) + 7919u));
-	return vec2(h.xy) * (1.0 / 4294967296.0);
+	const int bayer[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
+	ivec2 p = ivec2(pixel) & 3;
+	int index = bayer[p.y * 4 + p.x] + ((ddgiFrame & 1) != 0 ? 16 : 0);
+	return fract(vec2(0.5) + float(index) * vec2(0.7548776662, 0.5698402910));
 }
 
 // GGX sampled microfacet normal around n (alpha = roughness^2)
@@ -124,7 +122,11 @@ void main() {
 	float opac = gr.y;
 	float depth = textureLod(gbufferD, uv, 0.0).r;
 	// Not part of this refractive layer: keep the background
-	if (depth >= 1.0 || opac >= 1.0) return;
+	if (depth >= 1.0 || opac >= 1.0) {
+		imageStore(rawOut, ivec2(pixel), vec4(0.0));
+		imageStore(ssOut, ivec2(pixel), vec4(0.0));
+		return;
+	}
 
 	vec4 wp = InvVP * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
 	vec3 P = wp.xyz / wp.w;
@@ -136,9 +138,6 @@ void main() {
 	n.xy = n.z >= 0.0 ? g0.xy : octahedronWrap(g0.xy);
 	n = normalize(n);
 	float roughness = g0.z;
-	float metallic;
-	uint matid;
-	unpackFloatInt16(g0.w, metallic, matid);
 	// Seen from behind (a double sided surface): refract as if entering
 	if (dot(n, viewDir) > 0.0) n = -n;
 
@@ -160,6 +159,8 @@ void main() {
 	vec4 own = textureLod(refrSS, uv, 0.0);
 	vec3 refractionCol = own.z > 0.0 ? textureLod(background, own.xy, 0.0).rgb * own.w : ssSum / max(confSum, 1e-4);
 
+	if (any(isnan(refractionCol)) || any(isinf(refractionCol))) { refractionCol = vec3(0.0); conf = 0.0; }
+	vec4 traced = vec4(0.0);
 	if (conf < 0.99) {
 		vec3 h = roughness > 0.0 ? sampleGGX(n, roughness, noise2(pixel)) : n;
 		if (dot(h, viewDir) >= 0.0) h = n;
@@ -225,22 +226,12 @@ void main() {
 		// transmission through one unit of the medium
 		float transmission = clamp(1.0 - opac, 0.001, 1.0);
 		float absorption = -log(transmission) * ss_refractionAbsorption;
-		refractionCol = mix(radiance * exp(-absorption * travelled) * voxelgiRefr, refractionCol, conf);
+		traced.rgb = radiance * exp(-absorption * travelled) * voxelgiRefr;
+		// A NaN written into tex would reach the next frames through the lit
+		// image the reflections reuse
+		traced.a = any(isnan(traced.rgb)) || any(isinf(traced.rgb)) ? 0.0 : 1.0;
+		if (traced.a == 0.0) traced.rgb = vec3(0.0);
 	}
-
-	// Composite as ssrefr_resolve
-	vec3 f0 = surfaceF0(refractionCol, metallic);
-	float dotNV = max(dot(n, -viewDir), 0.0);
-	#ifdef _Brdf
-	vec2 envBRDF = texelFetch(senvmapBrdf, ivec2(clamp(vec2(dotNV, 1.0 - roughness) * 256.0, 0.0, 255.0)), 0).xy;
-	vec3 F = f0 * envBRDF.x + envBRDF.y;
-	#else
-	vec3 F = f0;
-	#endif
-	vec3 intensity = clamp((1.0 - opac) * (1.0 - F), 0.0, 1.0);
-	// A NaN written into tex would reach the next frames through the lit
-	// image the reflections reuse
-	if (any(isnan(refractionCol)) || any(isinf(refractionCol))) refractionCol = vec3(0.0);
-	vec3 color = textureLod(tex1, uv, 0.0).rgb;
-	imageStore(tex, ivec2(pixel), vec4(mix(refractionCol * intensity, color, opac), 1.0));
+	imageStore(rawOut, ivec2(pixel), traced);
+	imageStore(ssOut, ivec2(pixel), vec4(refractionCol, conf));
 }
