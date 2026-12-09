@@ -94,6 +94,8 @@ class DDGI {
 	static var refGrid: ConstantLocation;
 	static var refInvVP: ConstantLocation;
 	static var refEye: ConstantLocation;
+	static var refVP: ConstantLocation;
+	static var refScreenHits: ConstantLocation;
 	static var refResolution: ConstantLocation;
 	static var refFrame: ConstantLocation;
 	static var refLightCount: ConstantLocation;
@@ -239,7 +241,9 @@ class DDGI {
 			refGbufferD = shReflect.getTextureUnit("gbufferD");
 			refGbuffer0 = shReflect.getTextureUnit("gbuffer0");
 			refOut = shReflect.getTextureUnit("voxels_specular");
-			refSSR = shReflect.getTextureUnit("ssrFallback");
+			refSSR = shReflect.getTextureUnit("ssrPrev");
+			refScreenHits = shReflect.getConstantLocation("ddgiScreenHits");
+			refVP = shReflect.getConstantLocation("VP");
 			refGrid = shReflect.getConstantLocation("ddgiGrid");
 			refInvVP = shReflect.getConstantLocation("InvVP");
 			refEye = shReflect.getConstantLocation("eye");
@@ -549,13 +553,15 @@ class DDGI {
 		Compute.setSampledTexture(refGbufferD, rts.get("half").image);
 		Compute.setSampledTexture(refGbuffer0, rts.get("gbuffer0").image);
 		#if rp_ssr_voxel_fallback
-		Compute.setSampledTexture(refSSR, rts.get("ssr_fallback").image);
+		Compute.setSampledTexture(refSSR, rts.get("ssr_prev").image);
+		Compute.setInt(refScreenHits, armory.data.Config.raw.rp_ssr != false ? 1 : 0);
 		#end
 		Compute.setTexture(refOut, rts.get("voxels_specular").image, kha.compute.Access.Write);
 
 		Compute.setFloats(refGrid, grid);
 		m.setFrom(camera.V);
 		m.multmat(camera.P);
+		Compute.setMatrix(refVP, m.self);
 		m.getInverse(m);
 		Compute.setMatrix(refInvVP, m.self);
 		Compute.setFloat3(refEye, camera.transform.worldx(), camera.transform.worldy(), camera.transform.worldz());

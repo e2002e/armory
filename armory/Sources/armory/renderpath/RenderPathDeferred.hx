@@ -873,7 +873,12 @@ class RenderPathDeferred {
 		{
 			// Screen space reflections of the previous frame, the voxel
 			// specular resolve only traces cones where they found nothing
-			if (armory.data.Config.raw.rp_ssr != false) {
+			var ssrNeeded = armory.data.Config.raw.rp_ssr != false;
+			#if rp_ddgi_rt
+			// Hardware ray reflections reuse "ssr_prev" directly (DDGI.reflect)
+			if (DDGI.hardwareRays()) ssrNeeded = false;
+			#end
+			if (ssrNeeded) {
 				path.setTarget("ssr_raw");
 				path.bindTarget("ssr_prev", "tex");
 				path.bindTarget("_main", "gbufferD");

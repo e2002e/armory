@@ -5,12 +5,14 @@
 // cones (voxel_resolve_specular): writes the incoming specular radiance of the
 // visible surfaces into "voxels_specular", read by deferred_light.
 //
-// With the SSR fallback, screen space reflections are kept where they found a
-// hit and rays are traced elsewhere. One ray per pixel along a GGX sampled
+// One ray per pixel along a GGX sampled
 // reflection direction (the noise changes every frame, TAA averages it); very
 // rough surfaces fade to the probes' irradiance around the reflection
 // direction, a blurred reflection without the noise. Hits are shaded like the
-// probe rays (std/ddgi_rt.glsl).
+// probe rays (std/ddgi_rt.glsl), unless the hit is visible on screen: then the
+// lit image of the previous frame ("ssr_prev") gives its full shading. SSR is
+// not used: it takes points behind the visible surfaces for hits (the back of
+// an object reflected the front's color).
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -26,6 +28,7 @@ uniform sampler2D gbufferD;
 uniform sampler2D gbuffer0;
 uniform layout(rgba16f) image2D voxels_specular; // RGBA64 under rp_ddgi, see Inc.initGI
 uniform mat4 InvVP;
+uniform mat4 VP;
 uniform vec3 eye;
 uniform vec2 postprocess_resolution;
 uniform int ddgiFrame;
@@ -34,7 +37,8 @@ uniform sampler2D senvmapRadiance;
 uniform int envmapNumMipmaps;
 #endif
 #ifdef _SSRVoxelFallback
-uniform sampler2D ssrFallback; // SSR color, confidence in alpha
+uniform sampler2D ssrPrev; // Lit image of the previous frame
+uniform int ddgiScreenHits;
 #endif
 
 // Uncorrelated noise per pixel and frame (PCG 3D hash). Interleaved gradient
@@ -81,27 +85,6 @@ void main() {
 	n = normalize(n);
 	float roughness = g0.z;
 
-	#ifdef _SSRVoxelFallback
-	// As in voxel_resolve_specular: rays only where SSR found nothing, gathered
-	// over a 5x5 neighborhood for a gradual transition
-	vec2 texel = 1.0 / vec2(textureSize(ssrFallback, 0));
-	vec3 ssrSum = vec3(0.0);
-	float confSum = 0.0;
-	for (int j = -2; j <= 2; j++) {
-		for (int i = -2; i <= 2; i++) {
-			vec4 s = textureLod(ssrFallback, uv + vec2(i, j) * texel, 0.0);
-			ssrSum += s.rgb * s.a;
-			confSum += s.a;
-		}
-	}
-	float conf = confSum / 25.0;
-	vec3 ssrCol = ssrSum / max(confSum, 1e-4);
-	if (conf >= 0.99) {
-		imageStore(voxels_specular, ivec2(pixel), vec4(ssrCol, 1.0));
-		return;
-	}
-	#endif
-
 	vec3 v = normalize(eye - P);
 	vec3 mirror = reflect(-v, n);
 
@@ -147,6 +130,26 @@ void main() {
 		}
 		#endif
 		if (t <= -2.0) traced = blurred; // started under a surface after all
+		#ifdef _SSRVoxelFallback
+		else if (t >= 0.0 && ddgiScreenHits != 0) {
+			// Hit visible on screen: its lit color, with shadows and specular
+			vec3 hit = origin + r * t;
+			vec4 clip = VP * vec4(hit, 1.0);
+			if (clip.w > 0.0) {
+				// Sampled at the clip space position, as uv above
+				vec2 suv = clip.xy / clip.w * 0.5 + 0.5;
+				if (all(greaterThan(suv, vec2(0.0))) && all(lessThan(suv, vec2(1.0)))) {
+					float sd = textureLod(gbufferD, suv, 0.0).r * 2.0 - 1.0;
+					vec4 sp = InvVP * vec4(suv * 2.0 - 1.0, sd, 1.0);
+					vec3 S = sp.xyz / sp.w;
+					// The same surface: within the depth error of the
+					// half resolution, farthest of 2x2 depth
+					float tolerance = 0.05 + 0.02 * distance(eye, hit);
+					if (distance(S, hit) < tolerance) traced = textureLod(ssrPrev, suv, 0.0).rgb;
+				}
+			}
+		}
+		#endif
 		// Fireflies: a sample far brighter than the filtered reflection would
 		// sparkle through TAA
 		float lumTraced = dot(traced, vec3(0.2126, 0.7152, 0.0722));
@@ -154,10 +157,6 @@ void main() {
 		if (lumTraced > lumMax) traced *= lumMax / lumTraced;
 		color = mix(traced, blurred, blur);
 	}
-
-	#ifdef _SSRVoxelFallback
-	color = mix(color, ssrCol, conf);
-	#endif
 
 	imageStore(voxels_specular, ivec2(pixel), vec4(color, 1.0));
 }
