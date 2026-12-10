@@ -133,6 +133,29 @@ bool ddgiIntersect(const vec3 origin, const vec3 dir, const float tMin, const fl
 	return true;
 }
 
+// As ddgiIntersect, through the transparent surfaces (glass, the clear part
+// of a mix with a Transparent BSDF: material opacity below 0.5, see
+// ddgi_colors.material_opacity). The rays see every mesh as opaque and shaded
+// a bottle as a flat solid: its reflection on a bar was a dark shape whose
+// thin neck rays found or missed with the jitter (strobing)
+bool ddgiIntersectSolid(const vec3 origin, const vec3 dir, const float tMin, const float tMax, out float t, out vec3 n, out int material) {
+	vec3 o = origin;
+	float travelled = 0.0;
+	float tm = tMin;
+	for (int i = 0; i < 4; i++) {
+		if (!ddgiIntersect(o, dir, tm, tMax - travelled, t, n, material)) return false;
+		if (ddgiFetch1D(ddgiInstances, material).a >= 0.5) {
+			t += travelled;
+			return true;
+		}
+		float advance = t + 0.002;
+		travelled += advance;
+		o += dir * advance;
+		tm = 0.0;
+	}
+	return false;
+}
+
 // Diffuse shading of a hit at P with normal n: albedo * (direct + probes) + emission
 vec3 ddgiShade(const vec3 P, const vec3 n, const vec3 dir, const int material) {
 	vec3 albedo = ddgiFetch1D(ddgiInstances, material).rgb;
@@ -149,12 +172,13 @@ vec3 ddgiShade(const vec3 P, const vec3 n, const vec3 dir, const int material) {
 // draws them: with the mesh normal as is, not flipped (a single sided wall lit
 // from its front looks lit from behind too). Reflections need it to match the
 // screen space reflections they continue. The probe rays need the backfaces to
-// find probes inside geometry.
-float ddgiTraceRay(const vec3 origin, const vec3 dir, const float tMin, const float tMax, const bool twoSided, out vec3 color) {
+// find probes inside geometry. throughTransparent: see ddgiIntersectSolid.
+float ddgiTraceRay(const vec3 origin, const vec3 dir, const float tMin, const float tMax, const bool twoSided, const bool throughTransparent, out vec3 color) {
 	float t;
 	vec3 n;
 	int material;
-	if (!ddgiIntersect(origin, dir, tMin, tMax, t, n, material)) {
+	bool found = throughTransparent ? ddgiIntersectSolid(origin, dir, tMin, tMax, t, n, material) : ddgiIntersect(origin, dir, tMin, tMax, t, n, material);
+	if (!found) {
 		color = ddgiEnvironment(dir);
 		return -1.0;
 	}

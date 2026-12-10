@@ -56,13 +56,18 @@ vec2 noise2(const vec2 pixel) {
 	const int bayer[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
 	ivec2 p = ivec2(pixel) & 3;
 	int index = bayer[p.y * 4 + p.x];
-	// Each frame a different quarter of the stratum, the same on every
-	// pixel, in a cycle of 4 frames (2x2 inside the cell): 16 directions
-	// showed a small bright object (an emissive cone on a glossy floor) as
-	// 16 shifted copies, 64 over the cycle blend into one for the temporal
-	// filter. Not jittered per pixel (a fixed grain) nor randomly per frame
-	// (with a still camera the light moved over glossy surfaces under DLSS)
-	int f = ddgiFrame & 3;
+	// Each frame a different quarter of the stratum, in a cycle of 4 frames
+	// (2x2 inside the cell): 16 directions showed a small bright object (an
+	// emissive cone on a glossy floor) as 16 shifted copies, 64 over the
+	// cycle blend into one. Not jittered per pixel (a fixed grain) nor
+	// randomly per frame (with a still camera the light moved over glossy
+	// surfaces under DLSS). The 4x4 blocks of a 2x2 group are a quarter of
+	// the cycle apart, so every 7x7 filter window holds the 4 quarters in
+	// each frame: with the same quarter on every pixel the whole window
+	// moved together, the filter saw no disagreement between directions and
+	// the temporal blend took each step as a real change, edges reflected
+	// on a bar (the neck of a bottle) strobed with the cycle
+	int f = (ddgiFrame + ((ivec2(pixel).x >> 2) & 1) + 2 * ((ivec2(pixel).y >> 2) & 1)) & 3;
 	vec2 j = (vec2(f & 1, f >> 1) + 0.5) * 0.5;
 	return (vec2(index & 3, index >> 2) + j) * 0.25;
 }
@@ -114,7 +119,15 @@ void main() {
 		}
 		conf = confSum / 25.0;
 		vec4 own = textureLod(ssrFallback, uv, 0.0);
-		ssrCol = own.a > 0.5 ? own.rgb : ssrSum / max(confSum, 1e-4);
+		// The pixel's own hit on smooth surfaces, the gathered average from
+		// slightly rough ones on (one sharp ray per pixel is a grain there)
+		vec3 ssrAvg = ssrSum / max(confSum, 1e-4);
+		ssrCol = own.a > 0.5 ? mix(own.rgb, ssrAvg, smoothstep(0.02, 0.1, roughness)) : ssrAvg;
+		// One screen space ray cannot blur like the GGX lobe of the traced
+		// rays: rough surfaces go to the rays, else the screen space part is
+		// a sharp, saturated reflection that ends in a step where it hands
+		// over to the blurred traced one (Cornell's glossy floor)
+		conf *= 1.0 - smoothstep(0.1, 0.3, roughness);
 		if (any(isnan(ssrCol)) || any(isinf(ssrCol))) { ssrCol = vec3(0.0); conf = 0.0; }
 		if (conf >= 0.99) {
 			imageStore(voxels_specular, ivec2(pixel), vec4(ssrCol, 1.0));
@@ -155,7 +168,7 @@ void main() {
 		float depthError = 2.0 * footprint / max(dot(n, v), 0.05);
 		vec3 origin = P + v * depthError + n * 0.02;
 		vec3 traced;
-		float t = ddgiTraceRay(origin, r, 0.0, 1000.0, true, traced);
+		float t = ddgiTraceRay(origin, r, 0.0, 1000.0, true, true, traced);
 		#ifdef _Rad
 		if (t == -1.0) {
 			// Escaped: the sky as deferred_light reflects it, not the

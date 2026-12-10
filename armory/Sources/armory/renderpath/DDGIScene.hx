@@ -84,7 +84,7 @@ class DDGIScene {
 				var albedo = materialColor(mat, "ddgi_albedo", 0.8);
 				var emission = materialColor(mat, "ddgi_emission", 0.0);
 				for (c in albedo) materialData.push(c);
-				materialData.push(1.0);
+				materialData.push(materialOpacity(mat));
 				for (c in emission) materialData.push(c);
 				materialData.push(1.0);
 			}
@@ -150,6 +150,12 @@ class DDGIScene {
 		var id = Krom.raytraceCreateMesh(positions.buffer, indices.buffer);
 		if (id < 0) trace('DDGI: could not build the acceleration structure of ${data.name}');
 		return id;
+	}
+
+	/** Opacity of a material for the rays, the 4th value of ddgi_albedo: 1 when absent. **/
+	static function materialOpacity(mat: MaterialData): Float {
+		var c: kha.arrays.Float32Array = mat != null ? Reflect.field(mat.raw, "ddgi_albedo") : null;
+		return c != null && c.length >= 4 ? c[3] : 1.0;
 	}
 
 	static function materialColor(mat: MaterialData, field: String, def: Float): Array<Float> {

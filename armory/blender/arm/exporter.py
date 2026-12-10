@@ -2512,7 +2512,8 @@ Make sure the mesh only has tris/quads.""")
                 # Shading of the hardware traced probe rays (DDGIScene.hx)
                 import arm.material.ddgi_colors as ddgi_colors
                 albedo, emission = ddgi_colors.material_colors(material)
-                o['ddgi_albedo'] = list(albedo)
+                # Alpha: opacity for the rays (see ddgi_colors.material_opacity)
+                o['ddgi_albedo'] = list(albedo) + [ddgi_colors.material_opacity(material)]
                 o['ddgi_emission'] = list(emission)
 
             mat_users = self.material_to_object_dict

@@ -143,3 +143,56 @@ def material_colors(material):
     albedo = tuple(max(0.0, min(1.0, c)) for c in albedo)
     emission = tuple(max(0.0, c) for c in emission)
     return albedo, emission
+
+
+def _shader_opacity(socket, depth=0):
+    """How much of what is plugged into a shader socket the flat shading of
+    the rays can stand for: 1 for diffuse-like surfaces, 0 for what is seen
+    through (Transparent, Glass, Refraction, transmission) or seen as a
+    reflection (Glossy). Mixes average by their factor (0.5 when driven)."""
+    if socket is None or not socket.is_linked or depth > 8:
+        return 1.0
+    node = socket.links[0].from_node
+    t = node.type
+    if t == 'BSDF_PRINCIPLED':
+        a = node.inputs.get('Alpha')
+        alpha = 0.5 if a is not None and a.is_linked else (a.default_value if a is not None else 1.0)
+        tr = node.inputs.get('Transmission Weight') or node.inputs.get('Transmission')
+        trans = 0.0 if tr is None or tr.is_linked else tr.default_value
+        return max(0.0, min(1.0, alpha * (1.0 - trans)))
+    if t in ('BSDF_TRANSPARENT', 'BSDF_GLASS', 'BSDF_REFRACTION', 'BSDF_GLOSSY', 'BSDF_ANISOTROPIC', 'HOLDOUT'):
+        return 0.0
+    if t in ('MIX_SHADER', 'ADD_SHADER'):
+        shaders = [i for i in node.inputs if i.type == 'SHADER']
+        a = _shader_opacity(shaders[0], depth + 1) if len(shaders) > 0 else 1.0
+        b = _shader_opacity(shaders[1], depth + 1) if len(shaders) > 1 else 1.0
+        if t == 'ADD_SHADER':
+            return min(1.0, a + b)
+        fac = node.inputs[0].default_value if not node.inputs[0].is_linked else 0.5
+        return a * (1.0 - fac) + b * fac
+    if t == 'GROUP' and node.node_tree is not None:
+        out = next((n for n in node.node_tree.nodes if n.type == 'GROUP_OUTPUT'), None)
+        if out is not None:
+            for i in out.inputs:
+                if i.type == 'SHADER':
+                    return _shader_opacity(i, depth + 1)
+    return 1.0
+
+
+def material_opacity(material):
+    """Opacity of a material for the hardware rays (ddgi_albedo alpha):
+    reflection rays and refraction rays leaving a medium go through what is
+    below 0.5. Only the materials of the transparent layers (refraction,
+    translucent) can be below 1; alpha clipped ones are opaque where drawn."""
+    import arm.material.mat_utils as mat_utils
+    if material is None or not material.use_nodes or material.node_tree is None:
+        return 1.0
+    if material.arm_discard or not mat_utils.is_transluc(material):
+        return 1.0
+    output = None
+    for n in material.node_tree.nodes:
+        if n.type == 'OUTPUT_MATERIAL' and (output is None or n.is_active_output):
+            output = n
+    if output is None:
+        return 1.0
+    return _shader_opacity(output.inputs.get('Surface'))

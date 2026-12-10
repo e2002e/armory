@@ -60,13 +60,18 @@ vec2 noise2(const vec2 pixel) {
 	const int bayer[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
 	ivec2 p = ivec2(pixel) & 3;
 	int index = bayer[p.y * 4 + p.x];
-	// Each frame a different quarter of the stratum, the same on every
-	// pixel, in a cycle of 4 frames (2x2 inside the cell): 16 directions
-	// showed a small bright object (an emissive cone on a glossy floor) as
-	// 16 shifted copies, 64 over the cycle blend into one for the temporal
-	// filter. Not jittered per pixel (a fixed grain) nor randomly per frame
-	// (with a still camera the light moved over glossy surfaces under DLSS)
-	int f = ddgiFrame & 3;
+	// Each frame a different quarter of the stratum, in a cycle of 4 frames
+	// (2x2 inside the cell): 16 directions showed a small bright object (an
+	// emissive cone on a glossy floor) as 16 shifted copies, 64 over the
+	// cycle blend into one. Not jittered per pixel (a fixed grain) nor
+	// randomly per frame (with a still camera the light moved over glossy
+	// surfaces under DLSS). The 4x4 blocks of a 2x2 group are a quarter of
+	// the cycle apart, so every 7x7 filter window holds the 4 quarters in
+	// each frame: with the same quarter on every pixel the whole window
+	// moved together, the filter saw no disagreement between directions and
+	// the temporal blend took each step as a real change, edges reflected
+	// on a bar (the neck of a bottle) strobed with the cycle
+	int f = (ddgiFrame + ((ivec2(pixel).x >> 2) & 1) + 2 * ((ivec2(pixel).y >> 2) & 1)) & 3;
 	vec2 j = (vec2(f & 1, f >> 1) + 0.5) * 0.5;
 	return (vec2(index & 3, index >> 2) + j) * 0.25;
 }
@@ -109,7 +114,7 @@ vec3 traceOut(const vec3 origin, const vec3 dir, const float roughness) {
 	// flat patches of the label's color in the holes, and which pixels did
 	// changed with the TAA/upscaling jitter (flicker)
 	for (int pass = 0; pass < 3; pass++) {
-		if (!ddgiIntersect(o, dir, 0.0, 1000.0, t, n, material)) return environment(dir, roughness);
+		if (!ddgiIntersectSolid(o, dir, 0.0, 1000.0, t, n, material)) return environment(dir, roughness);
 		hit = o + dir * t;
 
 		// Visible in the background on screen: its lit color

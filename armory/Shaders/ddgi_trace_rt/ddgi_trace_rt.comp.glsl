@@ -36,7 +36,7 @@ void main() {
 	vec3 dir = ddgiRayDirection(ray, ddgiRayRotation);
 
 	vec3 color;
-	float hitDistance = ddgiTraceRay(origin, dir, 0.0, ddgiMaxRayDistance, false, color);
+	float hitDistance = ddgiTraceRay(origin, dir, 0.0, ddgiMaxRayDistance, false, false, color);
 
 	imageStore(ddgiRays, ivec2(ray + cascade * ddgiRaysPerProbe, local), vec4(color, hitDistance));
 }
