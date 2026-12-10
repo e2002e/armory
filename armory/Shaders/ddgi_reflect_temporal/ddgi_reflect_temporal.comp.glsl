@@ -2,12 +2,11 @@
 
 // Denoising of the hardware ray reflections (ddgi_reflect_rt): one ray per
 // pixel is noisy on glossy surfaces and TAA alone does not average it out,
-// the more so with upscaling. The raw result is filtered over 5x5 (7x7)
-// pixels on glossy surfaces, then averaged with the filtered result of the previous
-// frame only (two images, no recursive history: it lags at most one frame),
-// reprojected with the camera motion and rejected where the surface was not
-// visible. Writes the result into "voxels_specular" (read by deferred_light)
-// and this frame's filtered result for the next one (ping-pong).
+// the more so with upscaling. The raw result is filtered over 7x7
+// pixels on glossy surfaces, then blended with the history (two images, ping-
+// pong), reprojected with the camera motion and rejected where the surface
+// was not visible. Writes the result into "voxels_specular" (read by
+// deferred_light) and the history.
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -32,8 +31,16 @@ uniform mat4 prevVP;
 uniform vec2 postprocess_resolution;
 uniform int ddgiHistoryValid;
 
-// Weight of the current frame against the previous one
-const float currentWeight = 0.5;
+// Weight of this frame in the blend: half when the camera moves, so the
+// reflections follow it without lag; 0.1 when still, where the only change
+// is the jitter of TAA/upscaling. At a low render scale the jitter slides
+// thin surfaces (a step seen at a grazing angle is a few render pixels)
+// under the filter window and each of its positions gives a slightly
+// different average: DLSS showed that as light moving slowly over glossy
+// surfaces, over its cycle of 64 positions. Large changes (objects,
+// lights) take this frame at once
+const float stillWeight = 0.1;
+const float movingWeight = 0.5;
 
 void main() {
 	const vec2 pixel = gl_GlobalInvocationID.xy;
@@ -54,8 +61,8 @@ void main() {
 	// apart, then the directions found averaged evenly. A plain weighted sum
 	// lets the directions present more often dominate: along the outline of
 	// an object, where only one side of the window is on the surface, their
-	// 4x4 pattern showed as stair steps switching every other frame. 5x5
-	// pixels, 7x7 where that misses some directions. No luminance weighting:
+	// 4x4 pattern showed as stair steps switching every other frame. 7x7
+	// pixels, so every direction is present. No luminance weighting:
 	// it would favor the darker directions and leave their pattern
 	vec4 g0 = textureLod(gbuffer0, uv, 0.0);
 	float roughness = g0.z;
@@ -69,17 +76,15 @@ void main() {
 		vec4 bins[16];
 		for (int b = 0; b < 16; b++) bins[b] = vec4(0.0);
 		ivec2 ip = ivec2(pixel);
-		for (int pass = 0; pass < 2; pass++) {
-			int r = pass == 0 ? 2 : 3;
-			if (pass == 1) {
-				int found = 0;
-				for (int b = 0; b < 16; b++) if (bins[b].w >= 0.5) found++;
-				if (found == 16) break;
-			}
+		// Always 7x7, no outer ring added only when a direction is missing:
+		// with upscaling the jitter moves the pixels over the surface and
+		// flipped that switch every frame, regions of a glossy floor jumped
+		// between two averages. The bins keep the uneven count per stratum
+		// from showing a grid
+		{
+			const int r = 3;
 			for (int j = -r; j <= r; j++) {
 				for (int i = -r; i <= r; i++) {
-					// The second pass adds the outer ring only
-					if (pass == 1 && abs(i) < 3 && abs(j) < 3) continue;
 					vec2 o = uv + vec2(i, j) * texel;
 					vec3 c = textureLod(raw, o, 0.0).rgb;
 					if (any(isnan(c)) || any(isinf(c))) continue;
@@ -139,11 +144,18 @@ void main() {
 			// The history starts uninitialized, a NaN would stick forever
 			bool finite = !any(isnan(history)) && !any(isinf(history));
 			if (finite && abs(history.a - prevPos.w) < 0.03 * prevPos.w) {
-				result = mix(history.rgb, current.rgb, currentWeight);
+				// Camera motion in render pixels; the jitter moves at most one
+				float motion = length((prevUV - uv) * postprocess_resolution);
+				float w = mix(stillWeight, movingWeight, smoothstep(1.0, 3.0, motion));
+				vec3 delta = abs(current.rgb - history.rgb);
+				vec3 level = max(current.rgb, history.rgb);
+				float change = max(delta.r, max(delta.g, delta.b)) / (max(level.r, max(level.g, level.b)) + 0.02);
+				w = mix(w, 1.0, smoothstep(0.3, 0.7, change));
+				result = mix(history.rgb, current.rgb, w);
 			}
 		}
 	}
 
 	imageStore(voxels_specular, ivec2(pixel), vec4(result, 1.0));
-	imageStore(histOut, ivec2(pixel), vec4(current.rgb, clipW));
+	imageStore(histOut, ivec2(pixel), vec4(result, clipW));
 }

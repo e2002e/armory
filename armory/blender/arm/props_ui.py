@@ -1774,7 +1774,10 @@ class ARM_PT_RenderPathVoxelsPanel(bpy.types.Panel):
             layout.label(text="DDGI needs the Deferred renderer, Forward uses Voxel GI", icon='ERROR')
 
         col = layout.column(align=True)
-        if rpdat.rp_voxels == 'DDGI':
+        if rpdat.rp_voxels == 'DDGI' and rpdat.arm_ddgi_rays_source == 'Hardware':
+            col.label(text="Diffuse light from probes, reflections and refraction", icon='INFO')
+            col.label(text="from hardware rays traced through the meshes.")
+        elif rpdat.rp_voxels == 'DDGI':
             col.label(text="Diffuse light from probes, reflections from voxel cones.", icon='INFO')
             col.label(text="Probe rays are traced through the voxel scene.")
         elif rpdat.rp_voxels == 'Voxel GI':
@@ -1793,7 +1796,9 @@ class ARM_PT_RenderPathGIVoxelScenePanel(bpy.types.Panel):
     @classmethod
     def poll(cls, context):
         rpdat = _get_rpdat()
-        return rpdat is not None and rpdat.rp_voxels != 'Off'
+        # DDGI hardware rays trace the meshes, nothing is voxelized
+        return rpdat is not None and rpdat.rp_voxels != 'Off' and \
+            not (rpdat.rp_voxels == 'DDGI' and rpdat.arm_ddgi_rays_source == 'Hardware')
 
     def draw(self, context):
         layout = self.layout
@@ -1874,7 +1879,6 @@ class ARM_PT_RenderPathGIDDGIPanel(bpy.types.Panel):
         col.prop(rpdat, 'arm_voxelgi_diff', text="Intensity")
         col.prop(rpdat, 'arm_ddgi_rays_source')
         if rpdat.arm_ddgi_rays_source == 'Hardware':
-            col.label(text="Voxel Scene settings unused", icon='INFO')
             # Hardware rays also trace the reflections and refraction
             col.separator()
             col.prop(rpdat, 'arm_voxelgi_occ', text="Occlusion")

@@ -48,18 +48,24 @@ uniform sampler2D gbufferD2;
 #endif
 #endif
 
-// Stratified, not random: the 16 pixels of a 4x4 block take 16 points of the
-// R2 low discrepancy sequence (in Bayer order, so neighbors are far apart in
-// the lobe) and the odd frames the next 16. The 5x5 filter of
-// ddgi_reflect_temporal then always averages the whole lobe evenly and the
-// two frames it blends hold 32 different directions: the result barely
-// changes from frame to frame, instead of blotches boiling with random
-// numbers. The pattern is fixed on screen, a still camera gives a still image
+// Stratified, not random: the 16 pixels of a 4x4 block take the 16 cells of a
+// 4x4 grid over the lobe (in Bayer order, so neighbors are far apart in it).
+// The 7x7 filter of ddgi_reflect_temporal then always averages the whole lobe
+// evenly, instead of blotches boiling with random numbers
 vec2 noise2(const vec2 pixel) {
 	const int bayer[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
 	ivec2 p = ivec2(pixel) & 3;
-	int index = bayer[p.y * 4 + p.x] + ((ddgiFrame & 1) != 0 ? 16 : 0);
-	return fract(vec2(0.5) + float(index) * vec2(0.7548776662, 0.5698402910));
+	int index = bayer[p.y * 4 + p.x];
+	// Jittered inside the stratum, per pixel: 16 directions shared by every
+	// block showed a small bright object (an emissive cone on a glossy floor)
+	// as 16 shifted copies, now a 7x7 window holds ~49 different ones. The
+	// pixel keeps its cell of the 4x4 grid, so the filter still bins by
+	// stratum. Not per frame: with a still camera the light then moved
+	// over glossy surfaces under DLSS
+	uint h = uint(pixel.x) * 73856093u ^ uint(pixel.y) * 19349663u;
+	h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+	vec2 j = vec2(float(h & 0xffffu), float(h >> 16)) / 65536.0;
+	return (vec2(index & 3, index >> 2) + j) * 0.25;
 }
 
 void main() {

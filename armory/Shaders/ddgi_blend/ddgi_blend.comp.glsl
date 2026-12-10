@@ -153,11 +153,19 @@ void main() {
 		if (!fresh) {
 			vec4 prev = imageLoad(ddgiIrradiance, texel);
 			float hysteresis = ddgiHysteresis;
-			// Adapt faster to large changes (lights switched on/off, moved objects)
+			// Adapt faster to large changes (lights switched on/off, moved
+			// objects), relative to the brightness: an absolute threshold is
+			// crossed by the ordinary noise of one update in a bright scene,
+			// the texel then took that noisy value and the light moved
+			// around like firelight. Never all at once: a few updates.
 			vec3 delta = abs(result.rgb - prev.rgb);
 			float change = max(delta.r, max(delta.g, delta.b));
-			if (change > 0.25) hysteresis = max(0.0, hysteresis - 0.15);
-			if (change > 0.8) hysteresis = 0.0;
+			float level = max(max(prev.r, max(prev.g, prev.b)), max(result.r, max(result.g, result.b)));
+			if (change > 0.8 * max(level, 0.05)) hysteresis *= 0.75;
+			// One update moves a texel by at most twice (half) its value: a
+			// few rays reaching a lamp or a bright gap made spots pulse. Real
+			// changes still go through, over several updates
+			result.rgb = clamp(result.rgb, prev.rgb * 0.5, prev.rgb * 2.0 + 0.05);
 			result = mix(result, prev, hysteresis);
 		}
 		imageStore(ddgiIrradiance, texel, result);

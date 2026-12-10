@@ -126,6 +126,10 @@ class DDGI {
 	static var rffConsts: Map<String, ConstantLocation> = new Map();
 	static var rfrUnits: Map<String, TextureUnit> = new Map();
 	static var rfrConsts: Map<String, ConstantLocation> = new Map();
+	// Ping-pong history of the refraction filter, as the reflections
+	static var refrHistory = 0;
+	static var refrHistoryValid = false;
+	static var refrPrevVP = iron.math.Mat4.identity();
 	#end
 	#end
 
@@ -196,7 +200,7 @@ class DDGI {
 		// Hardware ray reflections: raw result and the ping-pong history of
 		// their temporal accumulation, at render resolution like voxels_specular
 		for (name in ["ddgi_refl_raw", "ddgi_refl_hist0", "ddgi_refl_hist1"
-				#if (arm_voxelgi_refract && rp_ssrefr) , "ddgi_refr_raw", "ddgi_refr_ss" #end]) {
+				#if (arm_voxelgi_refract && rp_ssrefr) , "ddgi_refr_raw", "ddgi_refr_ss", "ddgi_refr_hist0", "ddgi_refr_hist1" #end]) {
 			var t = new iron.RenderPath.RenderTargetRaw();
 			t.name = name;
 			t.width = 0;
@@ -207,6 +211,11 @@ class DDGI {
 			path.createRenderTarget(t);
 		}
 		#end
+	}
+
+	static function gridCoord(x: Float, count: Int): Float {
+		var cell = Math.floor(x + 0.5);
+		return cell - Std.int(count / 2) + (x - cell) * 0.9;
 	}
 
 	static function createImage(name: String, width: Int, height: Int) {
@@ -311,10 +320,10 @@ class DDGI {
 				rfrUnits.set(u, shRefract.getTextureUnit(u));
 			}
 			shRefractFilter = path.getComputeShader("ddgi_refract_filter");
-			for (u in ["raw", "ss", "gbufferD", "gbuffer0", "gbuffer_refraction", "tex1", "tex", "senvmapBrdf"]) {
+			for (u in ["raw", "ss", "gbufferD", "gbuffer0", "gbuffer_refraction", "tex1", "tex", "senvmapBrdf", "hist", "histOut"]) {
 				rffUnits.set(u, shRefractFilter.getTextureUnit(u));
 			}
-			for (c in ["InvVP", "eye", "postprocess_resolution"]) rffConsts.set(c, shRefractFilter.getConstantLocation(c));
+			for (c in ["InvVP", "prevVP", "ddgiHistoryValid", "eye", "postprocess_resolution"]) rffConsts.set(c, shRefractFilter.getConstantLocation(c));
 			for (c in ["ddgiGrid", "InvVP", "VP", "eye", "postprocess_resolution", "ddgiFrame", "ddgiLightCount",
 					"envmapStrength", "shirr", "envmapNumMipmaps"]) {
 				rfrConsts.set(c, shRefract.getConstantLocation(c));
@@ -431,10 +440,13 @@ class DDGI {
 		for (i in 0...grid.length) gridPrev[i] = grid[i];
 		for (c in 0...Main.ddgiCascadeCount) {
 			var s = cascadeSpacing(c);
-			// floor(x / s + 0.5) - n / 2: the camera is inside the central probe cell
-			grid[c * 3] = Math.floor(camera.transform.worldx() / s + 0.5) - Std.int(Main.ddgiProbeCountX / 2);
-			grid[c * 3 + 1] = Math.floor(camera.transform.worldy() / s + 0.5) - Std.int(Main.ddgiProbeCountY / 2);
-			grid[c * 3 + 2] = Math.floor(camera.transform.worldz() / s + 0.5) - Std.int(Main.ddgiProbeCountZ / 2);
+			// floor(x / s + 0.5) - n / 2: the camera is inside the central probe
+			// cell. Plus the offset of the camera in that cell (-0.5..0.5)
+			// times 0.9: the shaders round it away for the grid and use it to
+			// fade the cascades around the camera itself, see ddgiCameraCell
+			grid[c * 3] = gridCoord(camera.transform.worldx() / s, Main.ddgiProbeCountX);
+			grid[c * 3 + 1] = gridCoord(camera.transform.worldy() / s, Main.ddgiProbeCountY);
+			grid[c * 3 + 2] = gridCoord(camera.transform.worldz() / s, Main.ddgiProbeCountZ);
 		}
 
 		// Uniformly random rotation of the ray directions (Shoemake)
@@ -470,7 +482,8 @@ class DDGI {
 		// slot's previous probe.
 		frame++;
 		for (c in 0...Main.ddgiCascadeCount) {
-			var scrolled = grid[c * 3] != gridPrev[c * 3] || grid[c * 3 + 1] != gridPrev[c * 3 + 1] || grid[c * 3 + 2] != gridPrev[c * 3 + 2];
+			var scrolled = Math.round(grid[c * 3]) != Math.round(gridPrev[c * 3]) || Math.round(grid[c * 3 + 1]) != Math.round(gridPrev[c * 3 + 1]) ||
+				Math.round(grid[c * 3 + 2]) != Math.round(gridPrev[c * 3 + 2]);
 			var stride = (reset || scrolled) ? 1 : Main.ddgiUpdateStride;
 			var offset = stride == 1 ? 0 : frame % stride;
 			var updated = Std.int((probeCount() + stride - 1) / stride);
@@ -744,13 +757,26 @@ class DDGI {
 		Compute.setSampledTexture(rffUnits.get("gbuffer_refraction"), rts.get("gbuffer_refraction").image);
 		Compute.setSampledTexture(rffUnits.get("tex1"), rts.get("gbuffer1").image);
 		Compute.setTexture(rffUnits.get("tex"), target, kha.compute.Access.Write);
+		var histIn = rts.get(refrHistory == 0 ? "ddgi_refr_hist0" : "ddgi_refr_hist1").image;
+		var histOut = rts.get(refrHistory == 0 ? "ddgi_refr_hist1" : "ddgi_refr_hist0").image;
+		refrHistory = 1 - refrHistory;
+		Compute.setSampledTexture(rffUnits.get("hist"), histIn);
+		Compute.setTextureParameters(rffUnits.get("hist"), kha.graphics4.TextureAddressing.Clamp, kha.graphics4.TextureAddressing.Clamp,
+			kha.graphics4.TextureFilter.LinearFilter, kha.graphics4.TextureFilter.LinearFilter, kha.graphics4.MipMapFilter.NoMipFilter);
+		Compute.setTexture(rffUnits.get("histOut"), histOut, kha.compute.Access.Write);
 		#if arm_brdf
 		Compute.setSampledTexture(rffUnits.get("senvmapBrdf"), iron.Scene.active.embedded.get("brdf.png"));
 		#end
 		Compute.setMatrix(rffConsts.get("InvVP"), m.self);
+		Compute.setMatrix(rffConsts.get("prevVP"), refrPrevVP.self);
+		Compute.setInt(rffConsts.get("ddgiHistoryValid"), refrHistoryValid && !reset ? 1 : 0);
 		Compute.setFloat3(rffConsts.get("eye"), camera.transform.worldx(), camera.transform.worldy(), camera.transform.worldz());
 		Compute.setFloat2(rffConsts.get("postprocess_resolution"), target.width, target.height);
 		Compute.compute(Std.int((target.width + 7) / 8), Std.int((target.height + 7) / 8), 1);
+		m.setFrom(camera.V);
+		m.multmat(camera.P);
+		refrPrevVP.setFrom(m);
+		refrHistoryValid = true;
 	}
 	#end
 

@@ -3,7 +3,8 @@
 // Denoising and composite of the hardware ray refraction (ddgi_refract_rt):
 // the traced result is filtered on rough surfaces as ddgi_reflect_temporal
 // filters the reflections (each of the 16 stratified directions of a 4x4
-// block averaged apart over same surface neighbors, then evenly), blended
+// block averaged apart over same surface neighbors, then evenly) and blended
+// with its history as the reflections are (two images, ping-pong), then
 // with the screen space result by its confidence, then composited over "tex"
 // as ssrefr_resolve does. Smooth surfaces stay sharp: one direction only.
 
@@ -20,7 +21,11 @@ uniform sampler2D gbuffer0;
 uniform sampler2D gbuffer_refraction; // ior\opacity
 uniform sampler2D tex1;     // Shaded refractive surfaces
 uniform layout(rgba16f) image2D tex;
+uniform sampler2D hist;    // Traced and filtered refraction of the previous frame, clip w in alpha
+uniform layout(rgba16f) image2D histOut;
 uniform mat4 InvVP;
+uniform mat4 prevVP;
+uniform int ddgiHistoryValid;
 uniform vec3 eye;
 uniform vec2 postprocess_resolution;
 #ifdef _Brdf
@@ -38,7 +43,10 @@ void main() {
 	float opac = textureLod(gbuffer_refraction, uv, 0.0).y;
 	float depth = textureLod(gbufferD, uv, 0.0).r;
 	// Not part of this refractive layer: keep the background
-	if (depth >= 1.0 || opac >= 1.0) return;
+	if (depth >= 1.0 || opac >= 1.0) {
+		imageStore(histOut, ivec2(pixel), vec4(0.0));
+		return;
+	}
 
 	vec2 texel = 1.0 / postprocess_resolution;
 	vec4 g0 = textureLod(gbuffer0, uv, 0.0);
@@ -62,17 +70,12 @@ void main() {
 		vec4 bins[16];
 		for (int b = 0; b < 16; b++) bins[b] = vec4(0.0);
 		ivec2 ip = ivec2(pixel);
-		for (int pass = 0; pass < 2; pass++) {
-			int r = pass == 0 ? 2 : 3;
-			if (pass == 1) {
-				int found = 0;
-				for (int b = 0; b < 16; b++) if (bins[b].w >= 0.5) found++;
-				if (found == 16) break;
-			}
+		// Always 7x7, as ddgi_reflect_temporal: an outer ring added only when
+		// a direction is missing flips with the jitter of upscaling
+		{
+			const int r = 3;
 			for (int j = -r; j <= r; j++) {
 				for (int i = -r; i <= r; i++) {
-					// The second pass adds the outer ring only
-					if (pass == 1 && abs(i) < 3 && abs(j) < 3) continue;
 					vec2 o = uv + vec2(i, j) * texel;
 					vec4 c = textureLod(raw, o, 0.0);
 					if (c.a <= 0.0) continue;
@@ -108,6 +111,31 @@ void main() {
 		}
 		if (wsum > 0.0) traced = sum / wsum;
 	}
+
+	// Temporal blend, weights as in ddgi_reflect_temporal: 0.1 when the
+	// camera is still (the rays are jittered in their stratum every frame
+	// and the TAA/upscaling jitter slides the pixels), half when it moves,
+	// all of this frame on large changes. Rejected where the refractive
+	// surface was not there (its clip w differs)
+	float clipW = 1.0 / cp.w;
+	if (own.a > 0.0) {
+		vec4 prevPos = prevVP * vec4(P, 1.0);
+		vec2 prevUV = (prevPos.xy / prevPos.w) * 0.5 + 0.5;
+		if (ddgiHistoryValid != 0 && prevPos.w > 0.0 && all(greaterThan(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
+			vec4 history = textureLod(hist, prevUV, 0.0);
+			bool finite = !any(isnan(history)) && !any(isinf(history));
+			if (finite && history.a > 0.0 && abs(history.a - prevPos.w) < 0.03 * prevPos.w) {
+				float motion = length((prevUV - uv) * postprocess_resolution);
+				float w = mix(0.1, 0.5, smoothstep(1.0, 3.0, motion));
+				vec3 delta = abs(traced - history.rgb);
+				vec3 level = max(traced, history.rgb);
+				float change = max(delta.r, max(delta.g, delta.b)) / (max(level.r, max(level.g, level.b)) + 0.02);
+				w = mix(w, 1.0, smoothstep(0.3, 0.7, change));
+				traced = mix(history.rgb, traced, w);
+			}
+		}
+	}
+	imageStore(histOut, ivec2(pixel), own.a > 0.0 ? vec4(traced, clipW) : vec4(0.0));
 	vec3 refractionCol = mix(traced, ssc.rgb, ssc.a);
 
 	// Composite as ssrefr_resolve

@@ -53,6 +53,13 @@ ivec3 ddgiGridMin(const int c) {
 	return ivec3(round(vec3(ddgiGrid[c * 3], ddgiGrid[c * 3 + 1], ddgiGrid[c * 3 + 2])));
 }
 
+// Position of the camera in probe units from the first probe of cascade c:
+// ddgiGrid holds its offset in the central cell (times 0.9) on top of the grid
+vec3 ddgiCameraCell(const int c) {
+	vec3 raw = vec3(ddgiGrid[c * 3], ddgiGrid[c * 3 + 1], ddgiGrid[c * 3 + 2]);
+	return (raw - round(raw)) / 0.9 + vec3(ddgiProbeCount / 2);
+}
+
 float ddgiCascadeSpacing(const int c) {
 	return ddgiSpacing * float(1 << c);
 }
@@ -210,8 +217,13 @@ vec4 ddgiSampleCascade(const vec3 P, const vec3 n, const vec3 v, const int c,
 
 	// Fade out towards the grid border over a quarter of the grid (at least one
 	// cell) per axis, so the switch to the coarser cascade is gradual: over a
-	// single cell it shows as a line where the cascades differ slightly
-	vec3 toBorder = min(gridPos, maxPos - gridPos);
+	// single cell it shows as a line where the cascades differ slightly. The
+	// fade is centered on the camera, not on the grid: the grid moves by
+	// whole cells and the mix of the cascades jumped everywhere in the fade
+	// at each step, the diffuse light danced as the camera moved. The box
+	// is the largest the grid holds wherever the camera is in its cell
+	vec3 halfBox = min(vec3(ddgiProbeCount / 2), maxPos - vec3(ddgiProbeCount / 2)) - 0.5;
+	vec3 toBorder = min(halfBox - abs(gridPos - ddgiCameraCell(c)), min(gridPos, maxPos - gridPos));
 	vec3 blendCells = max(vec3(1.0), vec3(ddgiProbeCount - 1) * 0.25);
 	vec3 axisWeight = clamp(toBorder / blendCells, 0.0, 1.0);
 	axisWeight = axisWeight * axisWeight * (3.0 - 2.0 * axisWeight); // smoothstep
