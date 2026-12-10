@@ -162,10 +162,19 @@ void main() {
 		}
 	}
 	float conf = confSum / 25.0;
-	// The pixel's own hit when it has one: the average of the neighborhood
-	// only fills the pixels without, it would blur the refraction
+	// The pixel's own hit when it has one on smooth surfaces: the average of
+	// the neighborhood only fills the pixels without, it would blur the
+	// refraction. On rough ones the average: the step jitter of ssrefr_pass
+	// is a grain that moves with the TAA jitter, and hits and misses
+	// alternating where the confidence falls showed as a dithered seam
 	vec4 own = textureLod(refrSS, uv, 0.0);
-	vec3 refractionCol = own.z > 0.0 ? textureLod(background, own.xy, 0.0).rgb * own.w : ssSum / max(confSum, 1e-4);
+	vec3 ssAvg = ssSum / max(confSum, 1e-4);
+	float spread = smoothstep(0.02, 0.1, roughness);
+	vec3 refractionCol = own.z > 0.0 ? mix(textureLod(background, own.xy, 0.0).rgb * own.w, ssAvg, spread) : ssAvg;
+	// One screen space ray cannot blur like the GGX lobe of the traced rays:
+	// rough surfaces go to the rays, else the screen space part stays sharp
+	// next to a blurred traced one
+	conf *= 1.0 - smoothstep(0.1, 0.3, roughness);
 
 	if (any(isnan(refractionCol)) || any(isinf(refractionCol))) { refractionCol = vec3(0.0); conf = 0.0; }
 	vec4 traced = vec4(0.0);

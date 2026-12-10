@@ -550,7 +550,7 @@ class RenderPathDeferred {
 			t.width = 0;
 			t.height = 0;
 			t.displayp = Inc.getDisplayp();
-			t.format = "R32";
+			t.format = "RGBA128"; // depth, normal
 			t.scale = Inc.getSuperSampling();
 			t.depth_buffer = "refrdepth";
 			path.createRenderTarget(t);

@@ -423,6 +423,9 @@ def parse_normal_map_color_input(inp, strength_input=None):
             if strength != '1.0':
                 frag.write('n.xy *= {0};'.format(strength))
         frag.write('n = normalize(TBN * n);')
+        if mat_get_material().arm_two_sided:
+            # TBN comes from the vertex normal, flip as the attributes do
+            frag.write('if (!gl_FrontFacing) n *= -1;')
         state.con.add_elem('tang', 'short4norm')
     frag.write_normal -= 1
 

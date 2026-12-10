@@ -17,6 +17,19 @@ else:
     arm.enable_reload(__name__)
 
 
+def _mix_ior(ior1: str, opac1: str, w1: str, ior2: str, opac2: str, w2: str) -> str:
+    """IOR of a mix of two shaders: only the light they let through is
+    refracted, so each IOR counts by its share of the transmission. An opaque
+    shader (Glossy, Diffuse: the default 1.45) mixed with a Transparent BSDF
+    (1.0) bent the view through the transparent part, more where the mix
+    leans to the opaque one (a Layer Weight glass refracted at its rim).
+    Plain mix when nothing is transmitted."""
+    t1 = '(1.0 - {0}) * {1}'.format(opac1, w1)
+    t2 = '(1.0 - {0}) * {1}'.format(opac2, w2)
+    plain = '({0} * {1} + {2} * {3})'.format(ior1, w1, ior2, w2)
+    return '(({0} + {1}) > 1e-4 ? ({2} * {0} + {3} * {1}) / ({0} + {1}) : {4})'.format(t1, t2, ior1, ior2, plain)
+
+
 def parse_mixshader(node: bpy.types.ShaderNodeMixShader, out_socket: NodeSocket, state: ParserState) -> None:
     # Skip mixing if only one input is effectively used
     if not node.inputs[0].is_linked:
@@ -52,7 +65,7 @@ def parse_mixshader(node: bpy.types.ShaderNodeMixShader, out_socket: NodeSocket,
         mat_state.emission_type = mat_state.EmissionType.get_effective_combination(ek1, ek2)
     if state.parse_opacity:
         state.out_opacity = '({0} * {3} + {1} * {2})'.format(opac1, opac2, fac_var, fac_inv_var)
-        state.out_ior = '({0} * {3} + {1} * {2})'.format(ior1, ior2, fac_var, fac_inv_var)
+        state.out_ior = _mix_ior(ior1, opac1, fac_inv_var, ior2, opac2, fac_var)
 
 def parse_addshader(node: bpy.types.ShaderNodeAddShader, out_socket: NodeSocket, state: ParserState) -> None:
     mat_state.emission_type = mat_state.EmissionType.NO_EMISSION
@@ -73,7 +86,7 @@ def parse_addshader(node: bpy.types.ShaderNodeAddShader, out_socket: NodeSocket,
         mat_state.emission_type = mat_state.EmissionType.get_effective_combination(ek1, ek2)
     if state.parse_opacity:
         state.out_opacity = '({0} * 0.5 + {1} * 0.5)'.format(opac1, opac2)
-        state.out_ior = '({0} * 0.5 + {1} * 0.5)'.format(ior1, ior2)
+        state.out_ior = _mix_ior(ior1, opac1, '0.5', ior2, opac2, '0.5')
 
 
 # TODO: Refactor using c.get_*_input()

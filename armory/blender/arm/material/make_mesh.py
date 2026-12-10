@@ -155,7 +155,10 @@ def make_base(con_mesh, parse_opacity):
     frag.write_attrib('vec3 n = normalize(wnormal);')
 
     if mat_state.material.arm_two_sided:
-        frag.write('if (!gl_FrontFacing) n *= -1;')  # Flip normal when drawing back-face
+        # Flip normal when drawing back-face, before the nodes: dotNV (Layer
+        # Weight, Fresnel) taken with the unflipped normal was 0 on every
+        # back-face, the inside of an open glass came out fully "grazing"
+        frag.write_attrib('if (!gl_FrontFacing) n *= -1;')
 
     if not is_displacement and not vattr_written:
         make_attrib.write_vertpos(vert)
@@ -343,7 +346,10 @@ def make_forward_mobile(con_mesh):
         frag.write_attrib('vec3 n = normalize(wnormal);')
 
     if mat_state.material.arm_two_sided:
-        frag.write('if (!gl_FrontFacing) n *= -1;')  # Flip normal when drawing back-face
+        # Flip normal when drawing back-face, before the nodes: dotNV (Layer
+        # Weight, Fresnel) taken with the unflipped normal was 0 on every
+        # back-face, the inside of an open glass came out fully "grazing"
+        frag.write_attrib('if (!gl_FrontFacing) n *= -1;')
 
     make_attrib.write_vertpos(vert)
 
