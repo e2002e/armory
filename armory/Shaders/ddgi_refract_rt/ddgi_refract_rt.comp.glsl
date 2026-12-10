@@ -97,22 +97,46 @@ vec3 environment(const vec3 dir, const float roughness) {
 
 // What a ray leaving the medium sees
 vec3 traceOut(const vec3 origin, const vec3 dir, const float roughness) {
+	vec3 o = origin;
 	float t;
 	vec3 n;
 	int material;
-	if (!ddgiIntersect(origin, dir, 0.0, 1000.0, t, n, material)) return environment(dir, roughness);
-	vec3 hit = origin + dir * t;
+	vec3 hit;
+	// The rays see every mesh as opaque. Where the screen shows something
+	// behind the hit, the surface hit is not drawn there: the cut out part of
+	// an alpha clipped mesh (a label wrapped around a bottle) or another
+	// refractive surface. The ray goes on through it: shading it instead put
+	// flat patches of the label's color in the holes, and which pixels did
+	// changed with the TAA/upscaling jitter (flicker)
+	for (int pass = 0; pass < 3; pass++) {
+		if (!ddgiIntersect(o, dir, 0.0, 1000.0, t, n, material)) return environment(dir, roughness);
+		hit = o + dir * t;
 
-	// Visible in the background on screen: its lit color
-	vec4 clip = VP * vec4(hit, 1.0);
-	if (clip.w > 0.0) {
+		// Visible in the background on screen: its lit color
+		vec4 clip = VP * vec4(hit, 1.0);
+		if (clip.w <= 0.0) break;
 		vec2 suv = clip.xy / clip.w * 0.5 + 0.5; // Sampled at the clip space position, as uv in main
-		if (all(greaterThan(suv, vec2(0.0))) && all(lessThan(suv, vec2(1.0)))) {
-			float sd = textureLod(gbufferD1, suv, 0.0).r * 2.0 - 1.0;
-			vec4 sp = InvVP * vec4(suv * 2.0 - 1.0, sd, 1.0);
-			float tolerance = 0.02 + 0.01 * distance(eye, hit);
-			if (distance(sp.xyz / sp.w, hit) < tolerance) return textureLod(background, suv, 0.0).rgb;
+		if (!(all(greaterThan(suv, vec2(0.0))) && all(lessThan(suv, vec2(1.0))))) break;
+		float sd = textureLod(gbufferD1, suv, 0.0).r * 2.0 - 1.0;
+		vec4 sp = InvVP * vec4(suv * 2.0 - 1.0, sd, 1.0);
+		vec3 screenP = sp.xyz / sp.w;
+		float tolerance = 0.02 + 0.01 * distance(eye, hit);
+		if (distance(screenP, hit) < tolerance) return textureLod(background, suv, 0.0).rgb;
+		// The screen sees past the hit: go on behind it
+		if (distance(eye, screenP) > distance(eye, hit) + tolerance) {
+			o = hit + dir * 0.002;
+			continue;
 		}
+		// The surface on screen lies on the way to the hit: the ray went
+		// through something drawn that it does not see (a mesh missing from
+		// the ray traced scene, a single sided one), take its color. Stripes
+		// of shaded and screen pixels flickered with the jitter behind the
+		// label of a bottle
+		vec3 rel = screenP - o;
+		float along = dot(rel, dir);
+		if (along > 0.0 && along < t && length(rel - dir * along) < tolerance) return textureLod(background, suv, 0.0).rgb;
+		// Hidden on screen by something in front of it
+		break;
 	}
 	return ddgiShade(hit, n, dir, material);
 }
