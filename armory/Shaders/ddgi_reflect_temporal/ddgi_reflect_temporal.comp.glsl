@@ -67,6 +67,9 @@ void main() {
 	vec4 g0 = textureLod(gbuffer0, uv, 0.0);
 	float roughness = g0.z;
 	float spread = smoothstep(0.02, 0.1, roughness);
+	// How much the directions of the lobe disagree (max channel of their
+	// standard deviation): see the temporal blend
+	float lobeSpread = 0.0;
 	if (spread > 0.0 && depth > 0.0 && depth < 1.0) {
 		vec3 n = decodeNormal(g0.xy);
 		vec4 cp = InvVP * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
@@ -121,7 +124,17 @@ void main() {
 			sum += bins[b].rgb / bins[b].w * conf;
 			wsum += conf;
 		}
-		if (wsum > 0.0) current.rgb = sum / wsum;
+		if (wsum > 0.0) {
+			current.rgb = sum / wsum;
+			vec3 var2 = vec3(0.0);
+			for (int b = 0; b < 16; b++) {
+				if (bins[b].w <= 0.0) continue;
+				vec3 dv = bins[b].rgb / bins[b].w - current.rgb;
+				var2 += dv * dv * min(bins[b].w, 1.0);
+			}
+			vec3 sd = sqrt(var2 / wsum);
+			lobeSpread = max(sd.r, max(sd.g, sd.b));
+		}
 	}
 	vec3 result = current.rgb;
 	// Clip space w of this surface, kept in the history to detect disocclusion
@@ -149,7 +162,13 @@ void main() {
 				float w = mix(stillWeight, movingWeight, smoothstep(1.0, 3.0, motion));
 				vec3 delta = abs(current.rgb - history.rgb);
 				vec3 level = max(current.rgb, history.rgb);
-				float change = max(delta.r, max(delta.g, delta.b)) / (max(level.r, max(level.g, level.b)) + 0.02);
+				// Large changes are taken at once, but not those the sampling
+				// explains: where the directions disagree (a small bright
+				// object, an emissive cone, seen by some of them) the rays
+				// moving inside their stratum change the result from frame to
+				// frame, taking it whole made the reflection blink. A light
+				// switched on changes every direction alike
+				float change = max(delta.r, max(delta.g, delta.b)) / (max(level.r, max(level.g, level.b)) + 2.0 * lobeSpread + 0.02);
 				w = mix(w, 1.0, smoothstep(0.3, 0.7, change));
 				result = mix(history.rgb, current.rgb, w);
 			}

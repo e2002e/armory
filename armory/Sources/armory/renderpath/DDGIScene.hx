@@ -44,6 +44,10 @@ class DDGIScene {
 	static var instanceMeshes: Int32Array = null;
 	static var instanceTransforms: Float32Array = null;
 	static var instanceIndices: Uint32Array = null;
+	static var prevTransforms: Float32Array = null;
+	static var prevCount = -1;
+	/** An object moved (or appeared) since the previous update: the probes relocate again. **/
+	public static var moved(default, null) = true;
 	static var initialized = false;
 
 	public static function init() {
@@ -182,6 +186,17 @@ class DDGIScene {
 			instanceIndices[count] = i;
 			count++;
 		}
+		// Beyond 0.1 mm: a resting rigid body stays put
+		moved = count != prevCount;
+		if (prevTransforms == null || prevTransforms.length != instanceTransforms.length) {
+			prevTransforms = new Float32Array(instanceTransforms.length);
+			moved = true;
+		}
+		for (i in 0...count * 12) {
+			if (!moved && Math.abs(instanceTransforms[i] - prevTransforms[i]) > 1e-4) moved = true;
+			prevTransforms[i] = instanceTransforms[i];
+		}
+		prevCount = count;
 		Krom.raytraceSetInstances(instanceMeshes.buffer, instanceTransforms.buffer, instanceIndices.buffer, count);
 		updateLights();
 	}

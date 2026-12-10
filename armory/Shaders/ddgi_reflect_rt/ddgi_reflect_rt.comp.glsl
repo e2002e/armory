@@ -56,15 +56,14 @@ vec2 noise2(const vec2 pixel) {
 	const int bayer[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
 	ivec2 p = ivec2(pixel) & 3;
 	int index = bayer[p.y * 4 + p.x];
-	// Jittered inside the stratum, per pixel: 16 directions shared by every
-	// block showed a small bright object (an emissive cone on a glossy floor)
-	// as 16 shifted copies, now a 7x7 window holds ~49 different ones. The
-	// pixel keeps its cell of the 4x4 grid, so the filter still bins by
-	// stratum. Not per frame: with a still camera the light then moved
-	// over glossy surfaces under DLSS
-	uint h = uint(pixel.x) * 73856093u ^ uint(pixel.y) * 19349663u;
-	h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
-	vec2 j = vec2(float(h & 0xffffu), float(h >> 16)) / 65536.0;
+	// Each frame a different quarter of the stratum, the same on every
+	// pixel, in a cycle of 4 frames (2x2 inside the cell): 16 directions
+	// showed a small bright object (an emissive cone on a glossy floor) as
+	// 16 shifted copies, 64 over the cycle blend into one for the temporal
+	// filter. Not jittered per pixel (a fixed grain) nor randomly per frame
+	// (with a still camera the light moved over glossy surfaces under DLSS)
+	int f = ddgiFrame & 3;
+	vec2 j = (vec2(f & 1, f >> 1) + 0.5) * 0.5;
 	return (vec2(index & 3, index >> 2) + j) * 0.25;
 }
 

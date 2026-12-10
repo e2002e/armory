@@ -145,6 +145,7 @@ class DDGI {
 	static var blendCascade: ConstantLocation;
 	static var blendOffset: ConstantLocation;
 	static var blendRelocate: ConstantLocation;
+	static var relocateFrames = 0;
 	static var blendOffsets: TextureUnit;
 
 	static var frame = 0;
@@ -481,6 +482,19 @@ class DDGI {
 		// scrolled, so that the probes entering it never show the data of the
 		// slot's previous probe.
 		frame++;
+		#if rp_ddgi_rt
+		// Probe relocation (hardware rays) runs a while after a change only:
+		// on the random rays of every update the probes near surfaces never
+		// settled, and each move changed the light around them by moments.
+		// A still scene keeps its probes where they converged
+		var anyScrolled = false;
+		for (i in 0...grid.length) if (Math.round(grid[i]) != Math.round(gridPrev[i])) anyScrolled = true;
+		if (reset || anyScrolled || (rt && DDGIScene.moved)) relocateFrames = 120;
+		var relocate = rt && relocateFrames > 0;
+		if (relocateFrames > 0) relocateFrames--;
+		#else
+		var relocate = rt;
+		#end
 		for (c in 0...Main.ddgiCascadeCount) {
 			var scrolled = Math.round(grid[c * 3]) != Math.round(gridPrev[c * 3]) || Math.round(grid[c * 3 + 1]) != Math.round(gridPrev[c * 3 + 1]) ||
 				Math.round(grid[c * 3 + 2]) != Math.round(gridPrev[c * 3 + 2]);
@@ -546,7 +560,7 @@ class DDGI {
 			Compute.setInt(blendCascade, c);
 			Compute.setInt(blendStride, stride);
 			Compute.setInt(blendOffset, offset);
-			Compute.setInt(blendRelocate, rt ? 1 : 0);
+			Compute.setInt(blendRelocate, relocate ? 1 : 0);
 			Compute.setTexture(blendOffsets, rts.get("ddgi_offsets").image, kha.compute.Access.ReadWrite);
 			Compute.compute(updated, 1, 1);
 		}

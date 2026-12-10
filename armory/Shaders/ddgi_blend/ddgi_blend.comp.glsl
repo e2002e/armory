@@ -33,6 +33,7 @@ uniform layout(rgba16f) image2D ddgiOffsets;
 
 shared vec4 rayData[ddgiRaysPerProbe];
 shared vec3 rayDir[ddgiRaysPerProbe];
+shared float probeChange;
 
 void main() {
 	// One workgroup per updated probe
@@ -52,6 +53,30 @@ void main() {
 	}
 	barrier();
 
+	// Change of the whole probe: the average radiance of its rays against
+	// the average of its irradiance texels so far. One texel is too noisy to
+	// tell a light switched on from a few rays reaching a small emitter (an
+	// emissive cone lit the floor every other update), the probe is not
+	if (threadIndex == 0) {
+		vec3 cur = vec3(0.0);
+		float n = 0.0;
+		for (int i = 0; i < ddgiRaysPerProbe; ++i) {
+			if (rayData[i].a <= -2.0) continue;
+			cur += rayData[i].rgb;
+			n += 1.0;
+		}
+		cur /= max(n, 1.0);
+		vec3 prev = vec3(0.0);
+		for (int y = 0; y < DDGI_IRR_TILE; ++y)
+			for (int x = 0; x < DDGI_IRR_TILE; ++x)
+				prev += imageLoad(ddgiIrradiance, tile * DDGI_IRR_TILE + ivec2(x, y)).rgb;
+		prev /= float(DDGI_IRR_TILE * DDGI_IRR_TILE);
+		vec3 d = abs(cur - prev);
+		vec3 l = max(cur, prev);
+		probeChange = max(d.r, max(d.g, d.b)) / (max(l.r, max(l.g, l.b)) + 0.05);
+	}
+	barrier();
+
 	// Probes that just entered the scrolling grid have no history
 	ivec3 gridMin = ddgiGridMin(cascade);
 	ivec3 gridMinPrev = ivec3(round(vec3(ddgiGridPrev[cascade * 3], ddgiGridPrev[cascade * 3 + 1], ddgiGridPrev[cascade * 3 + 2])));
@@ -68,6 +93,10 @@ void main() {
 		// geometry it is in (behind the closest backface), away from a front
 		// face that is too close, or else back towards its grid position.
 		// Probes seeing mostly backfaces are disabled until they get out.
+		// With hysteresis: the ray directions are random every update, a
+		// probe close to a surface crossed the thresholds now and then,
+		// switched off and on or jumped back and forth, and the light around
+		// it flickered by moments (at the base of an emissive cone)
 		float spacing = ddgiCascadeSpacing(cascade);
 		float minFront = spacing * 0.25;
 		float maxOffset = spacing * 0.45;
@@ -85,26 +114,34 @@ void main() {
 				if (d > farthestFront) { farthestFront = d; farthestFrontDir = rayDir[i]; }
 			}
 		}
-		vec3 offset = imageLoad(ddgiOffsets, tile).xyz;
+		vec4 offsetData = imageLoad(ddgiOffsets, tile);
+		vec3 offset = offsetData.xyz;
+		bool wasEnabled = offsetData.w > 0.5;
+		bool enabled = fresh ? backfaces <= 0.25 : (wasEnabled ? backfaces <= 0.35 : backfaces < 0.15);
 		vec3 move = vec3(0.0);
-		if (backfaces > 0.25 && closestBack < 1e26) {
+		if (!enabled && closestBack < 1e26) {
+			// Inside: out at once, the probe is disabled meanwhile
 			move = closestBackDir * (closestBack + minFront * 0.5);
 		}
 		else if (closestFront < minFront) {
-			// Away from the closest surface, if that does not head into another one
+			// Away from the closest surface, if that does not head into
+			// another one. A quarter per update: one ray passing closer than
+			// the others made the probe jump
 			if (dot(closestFrontDir, farthestFrontDir) <= 0.0)
-				move = farthestFrontDir * min(minFront - closestFront, farthestFront * 0.5);
+				move = farthestFrontDir * min(minFront - closestFront, farthestFront * 0.5) * (fresh ? 1.0 : 0.25);
 			else
-				move = -closestFrontDir * (minFront - closestFront);
+				move = -closestFrontDir * (minFront - closestFront) * (fresh ? 1.0 : 0.25);
 		}
-		else if (closestFront > minFront && dot(offset, offset) > 1e-8) {
-			float back = min(closestFront - minFront, length(offset));
+		else if (closestFront > minFront * 2.0 && dot(offset, offset) > 1e-8) {
+			// Back towards the grid position once clearly away from the
+			// surfaces, gradually
+			float back = min(closestFront - minFront * 2.0, length(offset)) * 0.25;
 			move = -normalize(offset) * back;
 		}
 		vec3 next = offset + move;
 		float len = length(next);
 		if (len > maxOffset) next *= maxOffset / len;
-		imageStore(ddgiOffsets, tile, vec4(next, backfaces > 0.25 ? 0.0 : 1.0));
+		imageStore(ddgiOffsets, tile, vec4(next, enabled ? 1.0 : 0.0));
 	}
 
 	// Depth
@@ -152,20 +189,17 @@ void main() {
 		ivec2 texel = tile * DDGI_IRR_TILE + local;
 		if (!fresh) {
 			vec4 prev = imageLoad(ddgiIrradiance, texel);
-			float hysteresis = ddgiHysteresis;
-			// Adapt faster to large changes (lights switched on/off, moved
-			// objects), relative to the brightness: an absolute threshold is
-			// crossed by the ordinary noise of one update in a bright scene,
-			// the texel then took that noisy value and the light moved
-			// around like firelight. Never all at once: a few updates.
-			vec3 delta = abs(result.rgb - prev.rgb);
-			float change = max(delta.r, max(delta.g, delta.b));
-			float level = max(max(prev.r, max(prev.g, prev.b)), max(result.r, max(result.g, result.b)));
-			if (change > 0.8 * max(level, 0.05)) hysteresis *= 0.75;
-			// One update moves a texel by at most twice (half) its value: a
-			// few rays reaching a lamp or a bright gap made spots pulse. Real
-			// changes still go through, over several updates
-			result.rgb = clamp(result.rgb, prev.rgb * 0.5, prev.rgb * 2.0 + 0.05);
+			// Adapt faster to large changes of the whole probe (lights
+			// switched on/off, moved objects), relative to its brightness:
+			// an absolute threshold per texel is crossed by the ordinary
+			// noise of one update in a bright scene and the light moved
+			// around like firelight
+			float fast = smoothstep(0.4, 0.8, probeChange);
+			float hysteresis = ddgiHysteresis * mix(1.0, 0.5, fast);
+			// Otherwise one update moves a texel by at most twice (half) its
+			// value: a few rays reaching a lamp or a bright gap made spots
+			// pulse. Real changes still go through, over several updates
+			if (fast < 1.0) result.rgb = clamp(result.rgb, prev.rgb * 0.5, prev.rgb * 2.0 + 0.05);
 			result = mix(result, prev, hysteresis);
 		}
 		imageStore(ddgiIrradiance, texel, result);

@@ -64,6 +64,9 @@ void main() {
 	vec4 own = textureLod(raw, uv, 0.0);
 	vec3 traced = own.rgb;
 	float spread = smoothstep(0.02, 0.1, roughness);
+	// How much the directions of the lobe disagree (max channel of their
+	// standard deviation): see the temporal blend
+	float lobeSpread = 0.0;
 	if (spread > 0.0 && ssc.a < 0.99) {
 		// Plane tolerance: 1% of the distance to the camera
 		float planeScale = 100.0 * abs(cp.w);
@@ -109,7 +112,17 @@ void main() {
 			sum += bins[b].rgb / bins[b].w * conf;
 			wsum += conf;
 		}
-		if (wsum > 0.0) traced = sum / wsum;
+		if (wsum > 0.0) {
+			traced = sum / wsum;
+			vec3 var2 = vec3(0.0);
+			for (int b = 0; b < 16; b++) {
+				if (bins[b].w <= 0.0) continue;
+				vec3 dv = bins[b].rgb / bins[b].w - traced;
+				var2 += dv * dv * min(bins[b].w, 1.0);
+			}
+			vec3 sd = sqrt(var2 / wsum);
+			lobeSpread = max(sd.r, max(sd.g, sd.b));
+		}
 	}
 
 	// Temporal blend, weights as in ddgi_reflect_temporal: 0.1 when the
@@ -129,7 +142,13 @@ void main() {
 				float w = mix(0.1, 0.5, smoothstep(1.0, 3.0, motion));
 				vec3 delta = abs(traced - history.rgb);
 				vec3 level = max(traced, history.rgb);
-				float change = max(delta.r, max(delta.g, delta.b)) / (max(level.r, max(level.g, level.b)) + 0.02);
+				// Large changes are taken at once, but not those the sampling
+				// explains: where the directions disagree (a small bright
+				// object, an emissive cone, seen by some of them) the rays
+				// moving inside their stratum change the result from frame to
+				// frame, taking it whole made the reflection blink. A light
+				// switched on changes every direction alike
+				float change = max(delta.r, max(delta.g, delta.b)) / (max(level.r, max(level.g, level.b)) + 2.0 * lobeSpread + 0.02);
 				w = mix(w, 1.0, smoothstep(0.3, 0.7, change));
 				traced = mix(history.rgb, traced, w);
 			}
