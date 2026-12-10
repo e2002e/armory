@@ -501,9 +501,9 @@ class ArmRPListItem(bpy.types.PropertyGroup):
     arm_ssr_half_res: BoolProperty(name="Half Res", description="Trace in half resolution", default=True, update=update_renderpath)
     rp_voxels: EnumProperty(
         items=[('Off', 'Off', 'No dynamic global illumination'),
-               ('Voxel GI', 'Voxel GI', 'Voxel cone tracing: diffuse and reflections traced through the voxelized scene'),
+               ('Voxel GI', 'Voxel GI', 'Voxel cone tracing Global Illumination'),
                ('Voxel AO', 'Voxel AO', 'Voxel cone traced ambient occlusion only'),
-               ('DDGI', 'DDGI Probes', 'Dynamic Diffuse Global Illumination: cascades of irradiance probes following the camera, updated every frame by rays traced through the voxelized scene. Reflections still use voxel cones. Deferred renderer only, Forward falls back to Voxel GI')
+               ('DDGI', 'DDGI Probes', 'Dynamic Diffuse Global Illumination')
                ],
         name="Method", description="Dynamic global illumination method", default='Off', update=update_renderpath)
     arm_ddgi_probe_count: IntVectorProperty(name="Probes", description="Number of probes along X, Y and Z in each cascade. The grids follow the camera, centered on it", size=3, default=(16, 16, 8), min=2, max=32, update=update_renderpath)
