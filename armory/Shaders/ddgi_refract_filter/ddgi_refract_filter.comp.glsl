@@ -32,13 +32,55 @@ uniform vec2 postprocess_resolution;
 uniform sampler2D senvmapBrdf;
 #endif
 
-void main() {
-	const vec2 pixel = gl_GlobalInvocationID.xy;
-	if (any(greaterThanEqual(pixel, postprocess_resolution))) return;
-	vec2 uv = (pixel + 0.5) / postprocess_resolution;
+// The 7x7 window of the 8x8 pixels of a group loaded once, as in
+// ddgi_reflect_temporal (49 taps of three textures and a matrix per pixel
+// were the cost of these filters)
+const int R = 3;
+const int TILE = 8 + 2 * R;
+shared vec4 sCol[TILE * TILE]; // traced rgb, a: 1 where traced
+shared vec4 sPos[TILE * TILE]; // world position, w: 1 on the layer
+shared vec3 sNor[TILE * TILE]; // normal facing the camera
+
+vec2 pixelUV(const vec2 p) {
+	vec2 uv = (p + 0.5) / postprocess_resolution;
 	#ifdef _InvY
 	uv.y = 1.0 - uv.y;
 	#endif
+	return uv;
+}
+
+void main() {
+	const vec2 pixel = gl_GlobalInvocationID.xy;
+	ivec2 ip = ivec2(pixel);
+
+	// Load the tile (image pixel space)
+	ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8 - R;
+	ivec2 res = ivec2(postprocess_resolution);
+	for (int k = int(gl_LocalInvocationIndex); k < TILE * TILE; k += 64) {
+		ivec2 p = origin + ivec2(k % TILE, k / TILE);
+		vec4 col = vec4(0.0);
+		vec4 pos = vec4(0.0);
+		vec3 nor = vec3(0.0, 0.0, 1.0);
+		if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, res))) {
+			vec2 o = pixelUV(vec2(p));
+			vec4 c = textureLod(raw, o, 0.0);
+			if (c.a > 0.0) col = vec4(c.rgb, 1.0);
+			float d = textureLod(gbufferD, o, 0.0).r;
+			if (d < 1.0) {
+				vec4 op = InvVP * vec4(o * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
+				pos = vec4(op.xyz / op.w, 1.0);
+				nor = getNor(textureLod(gbuffer0, o, 0.0).xy);
+				if (dot(nor, pos.xyz - eye) > 0.0) nor = -nor;
+			}
+		}
+		sCol[k] = col;
+		sPos[k] = pos;
+		sNor[k] = nor;
+	}
+	barrier();
+
+	if (any(greaterThanEqual(pixel, postprocess_resolution))) return;
+	vec2 uv = pixelUV(pixel);
 
 	float opac = textureLod(gbuffer_refraction, uv, 0.0).y;
 	float depth = textureLod(gbufferD, uv, 0.0).r;
@@ -48,7 +90,6 @@ void main() {
 		return;
 	}
 
-	vec2 texel = 1.0 / postprocess_resolution;
 	vec4 g0 = textureLod(gbuffer0, uv, 0.0);
 	vec3 n = getNor(g0.xy);
 	float roughness = g0.z;
@@ -70,57 +111,50 @@ void main() {
 	if (spread > 0.0 && ssc.a < 0.99) {
 		// Plane tolerance: 1% of the distance to the camera
 		float planeScale = 100.0 * abs(cp.w);
-		vec4 bins[16];
-		for (int b = 0; b < 16; b++) bins[b] = vec4(0.0);
-		ivec2 ip = ivec2(pixel);
-		// Always 7x7, as ddgi_reflect_temporal: an outer ring added only when
-		// a direction is missing flips with the jitter of upscaling
-		{
-			const int r = 3;
-			for (int j = -r; j <= r; j++) {
-				for (int i = -r; i <= r; i++) {
-					vec2 o = uv + vec2(i, j) * texel;
-					vec4 c = textureLod(raw, o, 0.0);
-					if (c.a <= 0.0) continue;
-					float w = 1.0;
-					if (i != 0 || j != 0) {
-						float d = textureLod(gbufferD, o, 0.0).r;
-						if (d >= 1.0) continue;
-						vec4 op = InvVP * vec4(o * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
-						float planeDist = abs(dot(n, op.xyz / op.w - P));
-						vec3 on = getNor(textureLod(gbuffer0, o, 0.0).xy);
-						if (dot(on, viewDir) > 0.0) on = -on;
-						w = spread * exp(-planeDist * planeScale) * pow(max(dot(n, on), 0.0), 8.0);
-						if (w < 1e-3) continue;
-					}
-					// Stratum of that pixel (image rows run opposite to the
-					// texture rows with _InvY, see uv)
-					#ifdef _InvY
-					ivec2 q = (ip + ivec2(i, -j)) & 3;
-					#else
-					ivec2 q = (ip + ivec2(i, j)) & 3;
-					#endif
-					bins[q.y * 4 + q.x] += vec4(c.rgb * w, w);
-				}
-			}
-		}
+		ivec2 local = ip - origin;
+		// Each of the 16 stratified directions averaged apart (always 7x7:
+		// an outer ring added only when a direction is missing flips with
+		// the jitter of upscaling), one at a time in registers, then the
+		// directions found averaged evenly, as ddgi_reflect_temporal
 		vec3 sum = vec3(0.0);
+		vec3 sum2 = vec3(0.0);
 		float wsum = 0.0;
-		for (int b = 0; b < 16; b++) {
-			if (bins[b].w <= 0.0) continue;
-			float conf = min(bins[b].w, 1.0);
-			sum += bins[b].rgb / bins[b].w * conf;
-			wsum += conf;
+		for (int sy = 0; sy < 4; sy++) {
+			int dy0 = (sy - ip.y) & 3;
+			for (int sx = 0; sx < 4; sx++) {
+				int dx0 = (sx - ip.x) & 3;
+				vec4 bin = vec4(0.0);
+				for (int b = 0; b < 2; b++) {
+					int dy = dy0 - 4 * b;
+					if (dy < -R) continue;
+					for (int a = 0; a < 2; a++) {
+						int dx = dx0 - 4 * a;
+						if (dx < -R) continue;
+						int k = (local.y + dy) * TILE + local.x + dx;
+						vec4 c = sCol[k];
+						if (c.a == 0.0) continue;
+						float w = 1.0;
+						if (dx != 0 || dy != 0) {
+							vec4 op = sPos[k];
+							if (op.w == 0.0) continue;
+							float planeDist = abs(dot(n, op.xyz - P));
+							w = spread * exp(-planeDist * planeScale) * pow(max(dot(n, sNor[k]), 0.0), 8.0);
+							if (w < 1e-3) continue;
+						}
+						bin += vec4(c.rgb * w, w);
+					}
+				}
+				if (bin.w <= 0.0) continue;
+				float conf = min(bin.w, 1.0);
+				vec3 m = bin.rgb / bin.w;
+				sum += m * conf;
+				sum2 += m * m * conf;
+				wsum += conf;
+			}
 		}
 		if (wsum > 0.0) {
 			traced = sum / wsum;
-			vec3 var2 = vec3(0.0);
-			for (int b = 0; b < 16; b++) {
-				if (bins[b].w <= 0.0) continue;
-				vec3 dv = bins[b].rgb / bins[b].w - traced;
-				var2 += dv * dv * min(bins[b].w, 1.0);
-			}
-			vec3 sd = sqrt(var2 / wsum);
+			vec3 sd = sqrt(max(sum2 / wsum - traced * traced, vec3(0.0)));
 			lobeSpread = max(sd.r, max(sd.g, sd.b));
 		}
 	}

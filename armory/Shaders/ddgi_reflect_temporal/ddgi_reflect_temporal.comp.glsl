@@ -42,15 +42,55 @@ uniform int ddgiHistoryValid;
 const float stillWeight = 0.1;
 const float movingWeight = 0.5;
 
-void main() {
-	const vec2 pixel = gl_GlobalInvocationID.xy;
-	if (any(greaterThanEqual(pixel, postprocess_resolution))) return;
-	vec2 uv = (pixel + 0.5) / postprocess_resolution;
+// The 7x7 window of the 8x8 pixels of a group, loaded once: color, world
+// position and normal of each pixel, instead of 49 taps of three textures
+// and a matrix per pixel (the filter took ~15 ms of a 46 ms frame)
+const int R = 3;
+const int TILE = 8 + 2 * R;
+shared vec4 sCol[TILE * TILE]; // rgb, a: 1 when finite
+shared vec4 sPos[TILE * TILE]; // world position, w: 1 on a surface
+shared vec3 sNor[TILE * TILE];
+
+vec2 pixelUV(const vec2 p) {
+	vec2 uv = (p + 0.5) / postprocess_resolution;
 	#ifdef _InvY
 	uv.y = 1.0 - uv.y;
 	#endif
+	return uv;
+}
 
-	vec2 texel = 1.0 / postprocess_resolution;
+void main() {
+	const vec2 pixel = gl_GlobalInvocationID.xy;
+	ivec2 ip = ivec2(pixel);
+
+	// Load the tile (image pixel space: rows of the image, whatever _InvY)
+	ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8 - R;
+	ivec2 res = ivec2(postprocess_resolution);
+	for (int k = int(gl_LocalInvocationIndex); k < TILE * TILE; k += 64) {
+		ivec2 p = origin + ivec2(k % TILE, k / TILE);
+		vec4 col = vec4(0.0);
+		vec4 pos = vec4(0.0);
+		vec3 nor = vec3(0.0, 0.0, 1.0);
+		if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, res))) {
+			vec2 o = pixelUV(vec2(p));
+			vec3 c = textureLod(raw, o, 0.0).rgb;
+			if (!any(isnan(c)) && !any(isinf(c))) col = vec4(c, 1.0);
+			float d = textureLod(gbufferD, o, 0.0).r;
+			if (d > 0.0 && d < 1.0) {
+				vec4 op = InvVP * vec4(o * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
+				pos = vec4(op.xyz / op.w, 1.0);
+				nor = decodeNormal(textureLod(gbuffer0, o, 0.0).xy);
+			}
+		}
+		sCol[k] = col;
+		sPos[k] = pos;
+		sNor[k] = nor;
+	}
+	barrier();
+
+	if (any(greaterThanEqual(pixel, postprocess_resolution))) return;
+	vec2 uv = pixelUV(pixel);
+
 	vec4 current = textureLod(raw, uv, 0.0);
 	if (any(isnan(current)) || any(isinf(current))) current = vec4(0.0);
 	float depth = textureLod(gbufferD, uv, 0.0).r;
@@ -62,8 +102,10 @@ void main() {
 	// lets the directions present more often dominate: along the outline of
 	// an object, where only one side of the window is on the surface, their
 	// 4x4 pattern showed as stair steps switching every other frame. 7x7
-	// pixels, so every direction is present. No luminance weighting:
-	// it would favor the darker directions and leave their pattern
+	// pixels, so every direction is present (always: an outer ring added
+	// only when a direction was missing flipped with the upscaling jitter).
+	// No luminance weighting: it would favor the darker directions and leave
+	// their pattern
 	vec4 g0 = textureLod(gbuffer0, uv, 0.0);
 	float roughness = g0.z;
 	float spread = smoothstep(0.02, 0.1, roughness);
@@ -71,68 +113,61 @@ void main() {
 	// standard deviation): see the temporal blend
 	float lobeSpread = 0.0;
 	if (spread > 0.0 && depth > 0.0 && depth < 1.0) {
-		vec3 n = decodeNormal(g0.xy);
+		ivec2 local = ip - origin; // the center in the tile
+		int ci = local.y * TILE + local.x;
+		vec3 n = sNor[ci];
+		vec3 P = sPos[ci].xyz;
 		vec4 cp = InvVP * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
-		vec3 P = cp.xyz / cp.w;
 		// Plane tolerance: 1% of the distance to the camera
 		float planeScale = 100.0 * abs(cp.w);
-		vec4 bins[16];
-		for (int b = 0; b < 16; b++) bins[b] = vec4(0.0);
-		ivec2 ip = ivec2(pixel);
-		// Always 7x7, no outer ring added only when a direction is missing:
-		// with upscaling the jitter moves the pixels over the surface and
-		// flipped that switch every frame, regions of a glossy floor jumped
-		// between two averages. The bins keep the uneven count per stratum
-		// from showing a grid
-		{
-			const int r = 3;
-			for (int j = -r; j <= r; j++) {
-				for (int i = -r; i <= r; i++) {
-					vec2 o = uv + vec2(i, j) * texel;
-					vec3 c = textureLod(raw, o, 0.0).rgb;
-					if (any(isnan(c)) || any(isinf(c))) continue;
-					float w = 1.0;
-					if (i != 0 || j != 0) {
-						float d = textureLod(gbufferD, o, 0.0).r;
-						if (d <= 0.0 || d >= 1.0) continue;
-						// Distance to the plane of this surface, not depth: on
-						// a floor seen at a grazing angle the depth changes
-						// fast and neighbors would drop out in blocks
-						vec4 op = InvVP * vec4(o * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
-						float planeDist = abs(dot(n, op.xyz / op.w - P));
-						vec3 on = decodeNormal(textureLod(gbuffer0, o, 0.0).xy);
-						w = spread * exp(-planeDist * planeScale) * pow(max(dot(n, on), 0.0), 8.0);
-						if (w < 1e-3) continue;
-					}
-					// Stratum of that pixel (image rows run opposite to the
-					// texture rows with _InvY, see uv)
-					#ifdef _InvY
-					ivec2 q = (ip + ivec2(i, -j)) & 3;
-					#else
-					ivec2 q = (ip + ivec2(i, j)) & 3;
-					#endif
-					bins[q.y * 4 + q.x] += vec4(c * w, w);
-				}
-			}
-		}
-		// A direction seen only through weak neighbors counts less
+		// The directions one at a time, each accumulated in registers (an
+		// array of 16 bins indexed per tap lives in local memory): the pixels
+		// of stratum (sx, sy) are those with (pixel & 3) == (sx, sy), at most
+		// two offsets per axis inside -3..3
 		vec3 sum = vec3(0.0);
+		vec3 sum2 = vec3(0.0);
 		float wsum = 0.0;
-		for (int b = 0; b < 16; b++) {
-			if (bins[b].w <= 0.0) continue;
-			float conf = min(bins[b].w, 1.0);
-			sum += bins[b].rgb / bins[b].w * conf;
-			wsum += conf;
+		for (int sy = 0; sy < 4; sy++) {
+			int dy0 = (sy - ip.y) & 3; // 0..3
+			for (int sx = 0; sx < 4; sx++) {
+				int dx0 = (sx - ip.x) & 3;
+				vec4 bin = vec4(0.0);
+				for (int b = 0; b < 2; b++) {
+					int dy = dy0 - 4 * b;
+					if (dy < -R) continue;
+					for (int a = 0; a < 2; a++) {
+						int dx = dx0 - 4 * a;
+						if (dx < -R) continue;
+						int k = (local.y + dy) * TILE + local.x + dx;
+						vec4 c = sCol[k];
+						if (c.a == 0.0) continue;
+						float w = 1.0;
+						if (dx != 0 || dy != 0) {
+							vec4 op = sPos[k];
+							if (op.w == 0.0) continue;
+							// Distance to the plane of this surface, not depth: on
+							// a floor seen at a grazing angle the depth changes
+							// fast and neighbors would drop out in blocks
+							float planeDist = abs(dot(n, op.xyz - P));
+							w = spread * exp(-planeDist * planeScale) * pow(max(dot(n, sNor[k]), 0.0), 8.0);
+							if (w < 1e-3) continue;
+						}
+						bin += vec4(c.rgb * w, w);
+					}
+				}
+				if (bin.w <= 0.0) continue;
+				// A direction seen only through weak neighbors counts less
+				float conf = min(bin.w, 1.0);
+				vec3 m = bin.rgb / bin.w;
+				sum += m * conf;
+				sum2 += m * m * conf;
+				wsum += conf;
+			}
 		}
 		if (wsum > 0.0) {
 			current.rgb = sum / wsum;
-			vec3 var2 = vec3(0.0);
-			for (int b = 0; b < 16; b++) {
-				if (bins[b].w <= 0.0) continue;
-				vec3 dv = bins[b].rgb / bins[b].w - current.rgb;
-				var2 += dv * dv * min(bins[b].w, 1.0);
-			}
-			vec3 sd = sqrt(var2 / wsum);
+			vec3 var2 = max(sum2 / wsum - current.rgb * current.rgb, vec3(0.0));
+			vec3 sd = sqrt(var2);
 			lobeSpread = max(sd.r, max(sd.g, sd.b));
 		}
 	}
