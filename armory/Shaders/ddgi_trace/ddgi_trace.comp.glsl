@@ -72,7 +72,7 @@ void main() {
 	bool backface = false;
 	float t = 0.0;
 
-	if (offset.w > 0.5) {
+	if (mod(offset.w, 2.0) > 0.5) { // w: enabled + 2 * relocation countdown
 		for (int i = 0; i < 160; ++i) {
 			if (t > ddgiMaxRayDistance) break;
 			vec3 P = origin + dir * t;

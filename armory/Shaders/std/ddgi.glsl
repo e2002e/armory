@@ -240,7 +240,7 @@ vec4 ddgiSampleCascade(const vec3 P, const vec3 n, const vec3 v, const int c,
 		ivec3 g = gridMin + base + corner;
 		ivec3 s = ddgiStorageCoord(g);
 		vec4 offset = texelFetch(ddgiOffsets, ddgiProbeTile(s, c), 0);
-		if (offset.w < 0.5) continue; // probe inside geometry
+		if (mod(offset.w, 2.0) < 0.5) continue; // probe inside geometry (w: enabled + 2 * relocation countdown)
 
 		vec3 probeP = ddgiProbeBasePosition(g, c) + offset.xyz;
 		vec3 trilinear = mix(1.0 - alpha, alpha, vec3(corner));

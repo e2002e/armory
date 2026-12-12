@@ -27,8 +27,16 @@ uniform int ddgiCascade;      // see ddgi_trace
 uniform int ddgiUpdateStride;
 uniform int ddgiUpdateOffset;
 // Hardware rays: probe relocation from the ray hits (RTXGI) instead of the
-// voxel SDF (ddgi_relocate), offsets read and written here
+// voxel SDF (ddgi_relocate), offsets read and written here. 0: voxel rays,
+// 1: relocate the probes still counting down only, 2: relocate all (reset,
+// an object moved). The offsets' w is enabled (0/1) + 2 * the number of
+// updates a probe still relocates: it starts when the probe enters the grid
 uniform int ddgiRelocate;
+// 1 for the first frames after a reset: all probes update every frame, the
+// blend converges faster and the probes relocate at full step, so the light
+// (and its bounces, each going through the probes once more) settles in a
+// few seconds instead of glowing on objects for many after the start
+uniform float ddgiSettle;
 uniform layout(rgba16f) image2D ddgiOffsets;
 
 shared vec4 rayData[ddgiRaysPerProbe];
@@ -88,7 +96,13 @@ void main() {
 	for (int i = 0; i < ddgiRaysPerProbe; ++i) backfaces += rayData[i].a <= -2.0 ? 1.0 : 0.0;
 	backfaces /= float(ddgiRaysPerProbe);
 
-	if (ddgiRelocate != 0 && threadIndex == 0) {
+	vec4 offsetData = imageLoad(ddgiOffsets, tile);
+	// Probes entering the grid relocate for 30 updates; after a reset the
+	// settle phase moves them all instead
+	float countdown = ddgiReset != 0 ? 0.0 : fresh ? 30.0 : floor(offsetData.w * 0.5 + 0.25);
+	float step = (fresh || ddgiSettle > 0.5) ? 1.0 : 0.25;
+	float hysteresisBase = mix(ddgiHysteresis, min(ddgiHysteresis, 0.85), ddgiSettle);
+	if (ddgiRelocate != 0 && threadIndex == 0 && (ddgiRelocate == 2 || countdown > 0.0)) {
 		// The rays started from the current offset: move the probe out of the
 		// geometry it is in (behind the closest backface), away from a front
 		// face that is too close, or else back towards its grid position.
@@ -114,9 +128,8 @@ void main() {
 				if (d > farthestFront) { farthestFront = d; farthestFrontDir = rayDir[i]; }
 			}
 		}
-		vec4 offsetData = imageLoad(ddgiOffsets, tile);
 		vec3 offset = offsetData.xyz;
-		bool wasEnabled = offsetData.w > 0.5;
+		bool wasEnabled = mod(offsetData.w, 2.0) > 0.5;
 		bool enabled = fresh ? backfaces <= 0.25 : (wasEnabled ? backfaces <= 0.35 : backfaces < 0.15);
 		vec3 move = vec3(0.0);
 		if (!enabled && closestBack < 1e26) {
@@ -128,9 +141,9 @@ void main() {
 			// another one. A quarter per update: one ray passing closer than
 			// the others made the probe jump
 			if (dot(closestFrontDir, farthestFrontDir) <= 0.0)
-				move = farthestFrontDir * min(minFront - closestFront, farthestFront * 0.5) * (fresh ? 1.0 : 0.25);
+				move = farthestFrontDir * min(minFront - closestFront, farthestFront * 0.5) * step;
 			else
-				move = -closestFrontDir * (minFront - closestFront) * (fresh ? 1.0 : 0.25);
+				move = -closestFrontDir * (minFront - closestFront) * step;
 		}
 		else if (closestFront > minFront * 2.0 && dot(offset, offset) > 1e-8) {
 			// Back towards the grid position once clearly away from the
@@ -141,7 +154,7 @@ void main() {
 		vec3 next = offset + move;
 		float len = length(next);
 		if (len > maxOffset) next *= maxOffset / len;
-		imageStore(ddgiOffsets, tile, vec4(next, enabled ? 1.0 : 0.0));
+		imageStore(ddgiOffsets, tile, vec4(next, (enabled ? 1.0 : 0.0) + 2.0 * max(countdown - 1.0, 0.0)));
 	}
 
 	// Depth
@@ -166,7 +179,7 @@ void main() {
 		ivec2 texel = tile * DDGI_DEPTH_TILE + local;
 		if (!fresh) {
 			vec3 prev = imageLoad(ddgiDepth, texel).rgb;
-			depth = mix(depth, prev, ddgiHysteresis);
+			depth = mix(depth, prev, hysteresisBase);
 		}
 		imageStore(ddgiDepth, texel, vec4(depth, 1.0));
 	}
@@ -195,7 +208,7 @@ void main() {
 			// noise of one update in a bright scene and the light moved
 			// around like firelight
 			float fast = smoothstep(0.4, 0.8, probeChange);
-			float hysteresis = ddgiHysteresis * mix(1.0, 0.5, fast);
+			float hysteresis = hysteresisBase * mix(1.0, 0.5, fast);
 			// Otherwise one update moves a texel by at most twice (half) its
 			// value: a few rays reaching a lamp or a bright gap made spots
 			// pulse. Real changes still go through, over several updates

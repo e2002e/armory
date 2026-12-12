@@ -82,7 +82,7 @@ void main() {
 					bestS = s;
 					bestC = c;
 					bestCenter = center;
-					bestActive = offset.w;
+					bestActive = mod(offset.w, 2.0); // w: enabled + 2 * relocation countdown
 				}
 			}
 		}
